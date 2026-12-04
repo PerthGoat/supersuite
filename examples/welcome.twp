@@ -1,0 +1,167 @@
+{
+  "format": "termword",
+  "version": 2,
+  "text": "A little room to write.\nSuperWrite\n\nYour words, with room to grow.\nDraft a letter, shape a report, or finish the chapter you started.\n\nMake it yours\nSelect a phrase, then press Ctrl+B, Alt+I or Ctrl+U.\nOpen the Format menu for headings, lists and paragraph alignment.\nPress F2 to inspect the formatting behind your words.\n\nFrom first draft to final copy\nSave rich documents with Ctrl+S. Export DOCX, HTML, RTF or Markdown.\nCheck spelling with F5; review the printed page with Ctrl+P.\nWork with tables, CSV mail merge, bookmarks and recorded macros.\n\nPress F1 for the guide, or Ctrl+N for a fresh page.",
+  "runs": [
+    {
+      "start": 0,
+      "end": 36,
+      "style": {
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "font": "Courier New",
+        "size": 12,
+        "color": ""
+      }
+    },
+    {
+      "start": 36,
+      "end": 46,
+      "style": {
+        "bold": false,
+        "italic": true,
+        "underline": false,
+        "strike": false,
+        "font": "Courier New",
+        "size": 12,
+        "color": ""
+      }
+    },
+    {
+      "start": 46,
+      "end": 601,
+      "style": {
+        "bold": false,
+        "italic": false,
+        "underline": false,
+        "strike": false,
+        "font": "Courier New",
+        "size": 12,
+        "color": ""
+      }
+    }
+  ],
+  "paragraphs": [
+    {
+      "align": "left",
+      "indent": 0,
+      "kind": "heading1",
+      "spacing": 1
+    },
+    {
+      "align": "left",
+      "indent": 0,
+      "kind": "body",
+      "spacing": 1
+    },
+    {
+      "align": "left",
+      "indent": 0,
+      "kind": "body",
+      "spacing": 1
+    },
+    {
+      "align": "left",
+      "indent": 0,
+      "kind": "heading2",
+      "spacing": 1
+    },
+    {
+      "align": "left",
+      "indent": 0,
+      "kind": "body",
+      "spacing": 1
+    },
+    {
+      "align": "left",
+      "indent": 0,
+      "kind": "body",
+      "spacing": 1
+    },
+    {
+      "align": "left",
+      "indent": 0,
+      "kind": "heading2",
+      "spacing": 1
+    },
+    {
+      "align": "left",
+      "indent": 0,
+      "kind": "bullet",
+      "spacing": 1
+    },
+    {
+      "align": "left",
+      "indent": 0,
+      "kind": "bullet",
+      "spacing": 1
+    },
+    {
+      "align": "left",
+      "indent": 0,
+      "kind": "bullet",
+      "spacing": 1
+    },
+    {
+      "align": "left",
+      "indent": 0,
+      "kind": "body",
+      "spacing": 1
+    },
+    {
+      "align": "left",
+      "indent": 0,
+      "kind": "heading2",
+      "spacing": 1
+    },
+    {
+      "align": "left",
+      "indent": 0,
+      "kind": "bullet",
+      "spacing": 1
+    },
+    {
+      "align": "left",
+      "indent": 0,
+      "kind": "bullet",
+      "spacing": 1
+    },
+    {
+      "align": "left",
+      "indent": 0,
+      "kind": "bullet",
+      "spacing": 1
+    },
+    {
+      "align": "left",
+      "indent": 0,
+      "kind": "body",
+      "spacing": 1
+    },
+    {
+      "align": "left",
+      "indent": 0,
+      "kind": "body",
+      "spacing": 1
+    }
+  ],
+  "page": {
+    "width": 80,
+    "height": 60,
+    "left": 8,
+    "right": 8,
+    "top": 4,
+    "bottom": 4,
+    "header": "SuperWrite • A little room to write",
+    "footer": "{page} / {pages}",
+    "numbers": true
+  },
+  "title": "A little room to write",
+  "author": "",
+  "notes": [],
+  "comments": [],
+  "bookmarks": {},
+  "objects": []
+}

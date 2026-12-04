@@ -1,0 +1,235 @@
+import asyncio
+import csv
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from prompt_toolkit.data_structures import Size
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
+
+from supersheet.app import SuperSheet
+from supersheet.formulas import CellError, cell_name, parse_address
+from supersheet.sheet import Cell, CellProperties, Sheet, load_sheet
+from supersuite.launcher import APPS
+
+
+class SheetTests(unittest.TestCase):
+    def test_formula_calculation_and_recalculation_through_history(self):
+        sheet = Sheet({(0, 0): "10", (1, 0): "2.5", (0, 1): "Notes", (0, 2): "=2*(A1+A2)-1",
+                       (1, 2): "=sum(A2:B1, +3)", (2, 2): "=AVERAGE(A1:A3)",
+                       (3, 2): "=COUNT(A1:B3)", (4, 2): "=MAX(A1:A2)-MIN(A1:A2)"})
+        self.assertEqual([sheet.value((row, 2)) for row in range(5)], [24.0, 15.5, 6.25, 2.0, 7.5])
+        sheet.edit((0, 0), "20")
+        self.assertEqual(sheet.value((0, 2)), 44.0)
+        self.assertEqual(sheet.undo(), (0, 0))
+        self.assertEqual(sheet.value((0, 2)), 24.0)
+        self.assertFalse(sheet.dirty)
+        self.assertEqual(sheet.redo(), (0, 0))
+        self.assertEqual(sheet.value((0, 2)), 44.0)
+        self.assertTrue(sheet.dirty)
+
+    def test_formula_errors_and_literal_values(self):
+        sheet = Sheet({(0, 0): "=B1", (0, 1): "=A1+1", (0, 2): "=9/0", (0, 3): "=A10001",
+                       (0, 4): "'001", (0, 5): "=AVERAGE(A2)", (0, 6): "=E1+1", (0, 7): "= (2* )",
+                       (0, 8): "=1e308*10", (0, 9): "=E1", (0, 10): "=A2"})
+        self.assertEqual([sheet.value((0, col)) for col in range(11)],
+                         [CellError.CYCLE, CellError.CYCLE, CellError.DIVISION, CellError.REFERENCE,
+                          "001", CellError.DIVISION, CellError.TYPE, CellError.SYNTAX,
+                          CellError.NUMBER, "001", 0.0])
+        sheet.edit((0, 1), "7")
+        self.assertEqual(sheet.value((0, 0)), 7.0)
+
+    def test_draft_history_is_independent_of_sheet(self):
+        sheet = Sheet({(0, 0): "initial"})
+        sheet.edit((0, 0), "committed")
+        draft = sheet.with_draft((0, 0), "draft")
+        draft.edit((0, 0), "changed draft")
+        self.assertEqual(sheet.undo(), (0, 0))
+        self.assertEqual(sheet.raw((0, 0)), "initial")
+        self.assertEqual(draft.raw((0, 0)), "changed draft")
+
+    def test_native_and_csv_round_trip(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            csv_path = folder / "incoming.csv"
+            csv_path.write_text('Title,Amount\n"Café, studio",10\n"Two\nlines",20\nTotal,=SUM(B2:B3)\n',
+                                encoding="utf-8-sig")
+            sheet = load_sheet(csv_path)
+            self.assertIsNone(sheet.path)
+            self.assertEqual(sheet.raw((1, 0)), "Café, studio")
+            self.assertEqual(sheet.raw((2, 0)), "Two\nlines")
+            self.assertEqual(sheet.value((3, 1)), 30.0)
+            path = sheet.save(folder / "sheet.ssheet")
+            self.assertEqual(load_sheet(path).cells, sheet.cells)
+            sheet.edit((9999, 255), "end")
+            sheet.save(path)
+            self.assertEqual(load_sheet(path).raw((9999, 255)), "end")
+            backup = json.loads(path.with_suffix(".ssheet.bak").read_text(encoding="utf-8"))
+            self.assertNotIn("IV10000", backup["cells"])
+
+            for invalid in ({"IW1": "outside"}, {"A1": 42}, {"A1": "first", "a1": "duplicate"}):
+                path.write_text(json.dumps({"format": "supersheet", "version": 1, "cells": invalid}),
+                                encoding="utf-8")
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    load_sheet(path)
+
+    def test_addresses_and_launcher_entry(self):
+        for name in ("A1", "AA120", "IV10000"):
+            self.assertEqual(cell_name(parse_address(name.lower())), name)
+        self.assertIn(("SuperSheet", "supersheet"), {(app.name, app.module) for app in APPS})
+
+    def test_batch_history_preserves_properties_and_export_uses_values(self):
+        sheet = Sheet()
+        cell = Cell("=2/4", CellProperties(number="percent", bold=True, note="Notes stay in the original"))
+        sheet.edit_data({(0, 0): cell, (0, 1): Cell("'=not a formula"), (1, 0): Cell("<a>")}, (0, 0))
+        self.assertEqual(sheet.undo(), (0, 0))
+        self.assertEqual(sheet.occupied(), set())
+        sheet.redo()
+        self.assertEqual(sheet.cell((0, 0)), cell)
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            native = sheet.save(folder / "sheet.ssheet")
+            self.assertEqual(load_sheet(native).cell((0, 0)), cell)
+            sheet.edit((1, 1), "new")
+            exported = sheet.export(folder / "sheet.csv")
+            with exported.open(encoding="utf-8", newline="") as stream:
+                self.assertEqual(list(csv.reader(stream)), [["0.5", "'=not a formula"], ["<a>", "new"]])
+            html = sheet.export(folder / "sheet.html").read_text(encoding="utf-8")
+            self.assertIn('<td class="bold number">50.00%</td>', html)
+            self.assertIn("&lt;a&gt;", html)
+            self.assertNotIn(cell.properties.note, html)
+            self.assertTrue(sheet.dirty)
+
+
+class SheetOutput(DummyOutput):
+    def get_size(self):
+        return Size(rows=28, columns=100)
+
+
+class SuperSheetTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        pipe = create_pipe_input()
+        self.pipe = pipe.__enter__()
+        self.addCleanup(pipe.__exit__, None, None, None)
+        config = tempfile.TemporaryDirectory()
+        self.addCleanup(config.cleanup)
+        self.config = Path(config.name)
+        self.editor = SuperSheet(config_dir=self.config, input=self.pipe, output=SheetOutput())
+        self.task = asyncio.create_task(self.editor.app.run_async())
+        self.addAsyncCleanup(self.stop)
+        await self.wait_for(lambda: "SuperSheet" in self.rendered_text())
+
+    async def stop(self):
+        if not self.task.done():
+            self.editor.app.exit()
+        await self.task
+
+    async def wait_for(self, check):
+        async def poll():
+            while not check():
+                await asyncio.sleep(.01)
+        await asyncio.wait_for(poll(), 5)
+
+    def rendered_text(self):
+        screen = self.editor.app.renderer.last_rendered_screen
+        if screen is None:
+            return ""
+        return "\n".join("".join(row[x].char for x in range(100)) for row in screen.data_buffer.values())
+
+    async def test_keyboard_mouse_and_formula_bar(self):
+        self.pipe.send_text("12\t3\t=A1*B1\r")
+        await self.wait_for(lambda: "36" in self.rendered_text())
+        self.assertEqual(self.editor.grid.cursor, (1, 2))
+        # Click the visible formula cell and inspect its source, then cancel a replacement.
+        self.pipe.send_text("\x1b[<0;50;5M\x1b[<0;50;5m")
+        await self.wait_for(lambda: self.editor.grid.cursor == (0, 2))
+        self.pipe.send_text("\x1bOQ\x01=1+1\x1b")
+        await self.wait_for(lambda: not self.editor.editing and "=A1*B1" in self.rendered_text())
+        self.assertEqual(self.editor.sheet.raw((0, 2)), "=A1*B1")
+        self.pipe.send_text("\x1b[3~\x1a")
+        await self.wait_for(lambda: "Undid cell edit" in self.rendered_text())
+        self.assertEqual(self.editor.sheet.value((0, 2)), 36.0)
+
+    async def test_save_open_and_scroll_to_last_cell(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "book"
+            path = target.with_suffix(".ssheet")
+            self.pipe.send_text("Summary\x13")
+            await self.wait_for(lambda: "Save sheet" in self.rendered_text())
+            self.pipe.send_text("\x01" + str(target) + "\r")
+            await self.wait_for(lambda: path.exists() and not self.editor.busy)
+            self.assertEqual(load_sheet(path).raw((0, 0)), "Summary")
+            self.pipe.send_text("\x07")
+            await self.wait_for(lambda: "Go to cell" in self.rendered_text())
+            self.pipe.send_text("\x01IV10000\r")
+            await self.wait_for(lambda: "IV10000" in self.rendered_text() and not self.editor.busy)
+            self.pipe.send_text("Reached\r")
+            await self.wait_for(lambda: "Reached" in self.rendered_text())
+            self.assertEqual(self.editor.grid.cursor, (9999, 255))
+            self.assertIsNotNone(self.editor.sheet.cells.get((9999, 255)))
+            self.pipe.send_text("\x0f")
+            await self.wait_for(lambda: "Open sheet" in self.rendered_text())
+            self.pipe.send_text(str(path) + "\r")
+            await self.wait_for(lambda: "Unsaved changes" in self.rendered_text())
+            self.pipe.send_text("\x1b[C\r")  # Discard.
+            await self.wait_for(lambda: "Opened book.ssheet" in self.rendered_text())
+            self.assertEqual(self.editor.sheet.cells, {(0, 0): "Summary"})
+
+    async def test_range_clipboard_undo_and_find_next(self):
+        self.editor.replace_sheet(Sheet({(0, 0): "Alpha Alpha", (0, 1): "=2*3"}))
+        self.pipe.send_text("\x1b[1;2C\x02\x03\x1b[B\x1b[D\x16")  # Select A1:B1, bold, copy, paste to A2.
+        await self.wait_for(lambda: self.editor.sheet.raw((1, 1)) == "=2*3")
+        self.assertTrue(self.editor.sheet.cell((1, 1)).properties.bold)
+        self.assertEqual(self.editor.sheet.value((1, 1)), 6.0)
+        self.pipe.send_text("\x1a")
+        await self.wait_for(lambda: "Undid cell edit" in self.rendered_text())
+        self.assertEqual(self.editor.sheet.raw((1, 0)), "")
+        self.assertEqual(self.editor.sheet.raw((1, 1)), "")
+        self.pipe.send_text("\x06")
+        await self.wait_for(lambda: "Case sensitive" in self.rendered_text())
+        self.pipe.send_text("Alpha\r\r\r")
+        await self.wait_for(lambda: "A1 at character 1" in self.rendered_text())
+        self.pipe.send_text("\x1bOR")
+        await self.wait_for(lambda: "A1 at character 7" in self.rendered_text())
+
+    async def test_recovered_sheet_stays_unsaved_and_preserves_original(self):
+        original = self.config / "original.ssheet"
+        source = Sheet({(0, 0): "Saved"})
+        source.save(original)
+        self.editor.replace_sheet(source)
+        source.edit((0, 0), "Recovered")
+        self.editor.autosave_once()
+        snapshot = self.editor.recovery.path(self.editor.tabs[0].recovery)
+        self.editor.replace_sheet(Sheet())  # Simulate restarting after an interrupted session.
+        self.editor.start(self.editor.recover)
+        await self.wait_for(lambda: "original.ssheet" in self.rendered_text())
+        self.pipe.send_text("\r")
+        await self.wait_for(lambda: self.editor.sheet.raw((0, 0)) == "Recovered")
+        self.assertTrue(self.editor.sheet.dirty)
+        self.assertIsNone(self.editor.sheet.path)
+        self.assertEqual(load_sheet(original).raw((0, 0)), "Saved")
+        recovered = self.config / "restored.ssheet"
+        self.pipe.send_text("\x13")
+        await self.wait_for(lambda: "Save sheet" in self.rendered_text())
+        self.pipe.send_text("\x01" + str(recovered) + "\r")
+        await self.wait_for(lambda: recovered.exists() and not self.editor.busy)
+        self.assertFalse(snapshot.exists())
+
+    async def test_open_path_completion_and_atomic_replace_all(self):
+        path = self.config / "quarter.ssheet"
+        canonical = Sheet({(0, 0): "Sample", (1, 0): "Second sample"}).save(path)
+        self.pipe.send_text("\x0f")
+        await self.wait_for(lambda: "Open sheet" in self.rendered_text())
+        self.pipe.send_text(str(path)[:-5] + "\t")
+        await self.wait_for(lambda: self.editor.app.current_buffer.text == str(path))
+        self.pipe.send_text("\r")
+        await self.wait_for(lambda: self.editor.sheet.path == canonical)
+        self.pipe.send_text("\x1b[19~")  # F8
+        await self.wait_for(lambda: "Replace with" in self.rendered_text())
+        self.pipe.send_text("sample\rFinal\r\r\t\x1b[C\r")
+        await self.wait_for(lambda: "Replaced 2 occurrences in 2 cells" in self.rendered_text())
+        self.assertEqual(self.editor.sheet.raw((1, 0)), "Second Final")
+        self.pipe.send_text("\x1a")
+        await self.wait_for(lambda: not self.editor.sheet.dirty)

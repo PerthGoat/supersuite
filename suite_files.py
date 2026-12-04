@@ -1,0 +1,88 @@
+"""Atomic file replacement for SuperSuite apps."""
+import asyncio
+import json
+import os
+import shutil
+import tempfile
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from uuid import uuid4
+
+
+def atomic_write(path: Path | str, payload: bytes, backup: bool = False) -> Path:
+    path = Path(path).expanduser().resolve()
+    if not path.parent.is_dir():
+        raise ValueError(f"Directory does not exist: {path.parent}")
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".supersuite-", delete=False) as stream:
+            temp = Path(stream.name)
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if backup and path.exists():
+            shutil.copy2(path, str(path) + ".bak")
+        os.replace(temp, path)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+    return path
+
+
+@dataclass
+class Recovery:
+    id: str = field(default_factory=lambda: uuid4().hex)
+    original: Path | None = None
+
+
+class RecoveryStore:
+    def __init__(self, config_dir: Path, suffix: str):
+        self.directory = (config_dir.expanduser() / "recovery").resolve()
+        self.suffix = suffix
+
+    def path(self, recovery: Recovery) -> Path:
+        return self.directory / (recovery.id + self.suffix)
+
+    def write(self, recovery: Recovery, payload: bytes):
+        self.directory.mkdir(parents=True, exist_ok=True)
+        atomic_write(self.path(recovery), payload)
+
+    def clear(self, recovery: Recovery, *, include_original: bool = True, keep: Path | None = None):
+        path = self.path(recovery)
+        if path == keep:
+            recovery.id = uuid4().hex
+        else:
+            path.unlink(missing_ok=True)
+        if include_original and recovery.original is not None:
+            if recovery.original != keep:
+                recovery.original.unlink(missing_ok=True)
+            recovery.original = None
+
+    def entries(self, exclude: set[Path]) -> list[tuple[Path, str]]:
+        entries = []
+        for path in self.directory.glob("*" + self.suffix):
+            if path in exclude:
+                continue
+            try:
+                data = json.loads(path.read_bytes())
+                source = data.get("recovery_source") if isinstance(data, dict) else None
+                if isinstance(source, str):
+                    entries.append((path.stat().st_mtime, path, source))
+            except (OSError, ValueError, RecursionError):
+                continue
+        choices = []
+        for modified, path, source in sorted(entries, reverse=True):
+            name = Path(source).name or source
+            timestamp = datetime.fromtimestamp(modified).strftime("%Y-%m-%d %H:%M:%S")
+            choices.append((path, f"{name}  ·  {timestamp}" + (f"  ·  {source}" if name != source else "")))
+        return choices
+
+    async def run(self, snapshot: Callable[[], None], report: Callable[[str], None]):
+        while True:
+            await asyncio.sleep(30)
+            try:
+                snapshot()
+            except (OSError, ValueError) as exc:
+                report(f"Recovery snapshot failed: {exc}")

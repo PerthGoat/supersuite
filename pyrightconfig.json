@@ -1,0 +1,7 @@
+{
+  "include": ["supersuite", "superwrite", "superslide", "supersheet", "suite_files.py", "terminal_ui.py", "true_render.py", "texteditor_cmdline.py", "tests"],
+  "typeCheckingMode": "standard",
+  "pythonVersion": "3.10",
+  "venvPath": ".",
+  "venv": ".venv"
+}

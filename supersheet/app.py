@@ -1,0 +1,819 @@
+"""A terminal spreadsheet with a formula bar and scrollable grid."""
+from __future__ import annotations
+
+import csv
+from bisect import bisect_left
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field, replace
+from datetime import date
+from io import StringIO
+from itertools import chain
+from pathlib import Path
+from re import Match
+from typing import cast
+
+from prompt_toolkit import Application
+from prompt_toolkit.document import Document
+from prompt_toolkit.filters import Condition
+from prompt_toolkit.formatted_text import StyleAndTextTuples
+from prompt_toolkit.input import Input
+from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.keys import Keys
+from prompt_toolkit.layout import ConditionalContainer, Dimension, FloatContainer, HSplit, VSplit, Window
+from prompt_toolkit.layout.controls import FormattedTextControl
+from prompt_toolkit.output import Output
+from prompt_toolkit.selection import SelectionState
+from prompt_toolkit.styles import Style
+from prompt_toolkit.widgets import TextArea
+
+from suite_files import Recovery, RecoveryStore
+from terminal_ui import (SuiteDialogs, SuiteLayout, action_text, check_spelling, create_terminal_output, literal_pattern,
+                         refresh_terminal_background, search_form)
+from true_render import InlineRender, Scene, open_view
+
+from .formulas import COLUMNS, ROWS, Address, CellError, FormulaError, cell_name, parse_address
+from .grid import Grid, value_text, visible_text
+from .sheet import NUMBER_FORMATS, Cell, Sheet, load_sheet, normalized
+
+THEME = Style.from_dict({
+    "workspace": "bg:#131f25 #e1eef1",
+    "brand": "bg:#103a3e #aef4e4 bold",
+    "file": "#d3e9eb",
+    "changed": "#ffd68d bold",
+    "toolbar": "bg:#25353e #d4e7eb",
+    "address": "bg:#9debdc #0d3338 bold",
+    "formula": "bg:#1c3038 #d8edf0",
+    "formula-edit": "bg:#304952 #ffffff",
+    "fx": "#8fd8c9 bold",
+    "grid-axis": "bg:#243d46 #a8c7d0 bold",
+    "grid-axis-active": "bg:#3c676c #e1fff8 bold",
+    "grid-even": "bg:#1d3039 #edf6f8",
+    "grid-odd": "bg:#223640 #edf6f8",
+    "grid-active": "bg:#9debdc #0d3338 bold",
+    "grid-selected": "bg:#375a5d #e1fff8",
+    "grid-rule": "bg:#243d46 #4b656e",
+    "grid-error": "#ffc59d bold",
+    "status": "bg:#25353e #dbeef0",
+    "hint": "bg:#131f25 #a8c7d0",
+    "selected-text": "bg:#416d73 #ffffff",
+    "dialog.body": "bg:#263f48 #ebf5f7",
+    "dialog frame.label": "#9debdc bold",
+    "dialog text-area": "bg:#172a32 #ffffff",
+    "button": "bg:#385861 #ffffff",
+    "button.focused": "bg:#9debdc #103a3e bold",
+})
+
+HELP = (
+    "Arrows or click     Select a cell\n"
+    "Tab / Enter        Move right / down\n"
+    "F2 or click fx     Edit the selected cell\n"
+    "Type               Start replacing a cell\n"
+    "Enter / Esc        Commit / cancel an edit\n"
+    "Alt+Enter          Insert a line break while editing\n"
+    "Delete             Clear the selected cell\n"
+    "Ctrl+Z / Ctrl+Y    Undo / redo cell changes\n"
+    "Shift+arrows       Select a cell range\n"
+    "Ctrl+A             Select the used grid\n"
+    "Ctrl+C/X/V         Copy / cut / paste a cell range\n"
+    "Ctrl+F / F3 / F8   Find / next / replace cell contents\n"
+    "Ctrl+G             Go to a cell, for example AA20\n"
+    "Ctrl+N / Ctrl+O    New sheet / open sheet or CSV\n"
+    "Ctrl+S / F4        Save / save as\n"
+    "Alt+P              Toggle live trueRender\n"
+    "Alt+M              Switch trueRender between split and full pane\n"
+    "Ctrl+P             Open read-only preview\n"
+    "F10                Commands including tabs, export and recovery\n"
+    "Ctrl+Q             Quit\n\n"
+    "Start formulas with =, for example =A2*B2 or\n"
+    "=SUM(C2:C8). Use +, -, *, / and parentheses.\n"
+    "Functions include SUM, AVERAGE, MIN, MAX and COUNT.\n"
+    "Start a value with an apostrophe to keep it as text."
+)
+
+
+@dataclass
+class SheetTab:
+    sheet: Sheet
+    cursor: Address = (0, 0)
+    anchor: Address | None = None
+    scroll: Address = (0, 0)
+    recovery: Recovery = field(default_factory=Recovery)
+
+
+@dataclass(frozen=True)
+class CellBlock:
+    height: int
+    width: int
+    cells: dict[Address, Cell]
+
+
+class SuperSheet:
+    def __init__(self, sheet: Sheet | None = None, *, config_dir: Path | None = None,
+                 input: Input | None = None, output: Output | None = None):
+        self.tabs = [SheetTab(sheet if sheet is not None else Sheet())]
+        self.active = 0
+        self.recovery = RecoveryStore(config_dir or Path.home() / ".supersheet", ".ssheet")
+        self.search = ("", False, False)
+        self.last_match: tuple[Sheet, int, Address, tuple[str, bool, bool], int] | None = None
+        self.clipboard: CellBlock | None = None
+        self.grid = Grid(lambda: self.sheet, self.select_cell, self.move)
+        self.editing = False
+        self.busy = False
+        self.message = ""
+        self.field = TextArea(height=1, wrap_lines=False, style="class:formula-edit")
+        self.raster = InlineRender(self.raster_scene)
+        self.raster_key = None
+        self.raster_frame: Scene | None = None
+
+        grid_window = Window(self.grid, height=Dimension(min=1), always_hide_cursor=True)
+        formula_bar = VSplit([
+            Window(FormattedTextControl(self.address), width=10, height=1, style="class:address"),
+            Window(FormattedTextControl(lambda: action_text("  fx  ", self.begin_edit, "class:fx")),
+                   width=6, height=1, style="class:formula"),
+            ConditionalContainer(self.field, filter=Condition(lambda: self.editing)),
+            ConditionalContainer(Window(FormattedTextControl(self.raw_text), height=1, style="class:formula"),
+                                 filter=Condition(lambda: not self.editing)),
+        ])
+        self.root = FloatContainer(HSplit([
+            Window(FormattedTextControl(self.header), height=1, style="class:brand"),
+            Window(FormattedTextControl(self.toolbar), height=1, style="class:toolbar"),
+            formula_bar,
+            self.raster.attach(grid_window, lambda: self.app.output.get_size().columns),
+            Window(FormattedTextControl(self.status), height=1, style="class:status"),
+            Window(FormattedTextControl(self.hints), height=1, style="class:hint"),
+        ], style="class:workspace"), floats=[])
+        self.app: Application[None] = Application(
+            layout=SuiteLayout(self.root, focused_element=grid_window), key_bindings=self.bindings(),
+            full_screen=True, mouse_support=True, style=THEME, input=input,
+            output=output if output is not None else create_terminal_output(),
+            after_render=refresh_terminal_background,
+        )
+        self.dialogs = SuiteDialogs(self.app, self.root)
+
+    @property
+    def sheet(self) -> Sheet:
+        return self.tabs[self.active].sheet
+
+    def header(self) -> StyleAndTextTuples:
+        name = visible_text(self.sheet.source.name) if self.sheet.source else "Untitled sheet"
+        fragments: StyleAndTextTuples = [("", "  SuperSheet  "), ("class:file", " /  " + name)]
+        if self.sheet.dirty:
+            fragments.append(("class:changed", "   • Unsaved"))
+        if len(self.tabs) > 1:
+            fragments.extend(action_text(f"   Sheet {self.active+1}/{len(self.tabs)}", lambda: self.start(self.pick_sheet)))
+        return fragments
+
+    def toolbar(self) -> StyleAndTextTuples:
+        return (action_text("  Commands F10 ", lambda: self.start(self.commands))
+                + action_text(" New Ctrl+N ", lambda: self.start(self.new_sheet))
+                + action_text(" Open Ctrl+O ", lambda: self.start(self.open_sheet))
+                + action_text(" Save Ctrl+S ", lambda: self.start(self.save))
+                + action_text(" Go to Ctrl+G ", lambda: self.start(self.go_to))
+                + action_text(" trueRender Alt+P ", self.true_render))
+
+    def address(self) -> str:
+        return cell_name(self.grid.cursor).center(10)
+
+    def raw_text(self) -> StyleAndTextTuples:
+        raw = visible_text(self.sheet.raw(self.grid.cursor))
+        return action_text(raw or " ", self.begin_edit)
+
+    def hints(self) -> str:
+        if self.editing:
+            return "  Enter Commit   Esc Cancel   Alt+Enter New line"
+        return "  Arrows Move   F2 Edit   Del Clear   Ctrl+Z Undo   Ctrl+Q Quit"
+
+    def status(self) -> str:
+        if self.editing:
+            return f"  Editing {cell_name(self.grid.cursor)}"
+        if self.message:
+            return "  " + visible_text(self.message)
+        top, left, bottom, right = self.grid.bounds
+        if (top, left) != (bottom, right):
+            return f"  {cell_name((top, left))}:{cell_name((bottom, right))} selected"
+        value = self.sheet.value(self.grid.cursor)
+        props = self.sheet.cell(self.grid.cursor).properties
+        label = "Blank" if value is None else value_text(value, props)
+        return f"  {cell_name(self.grid.cursor)}   │   {label}{'   • Note' if props.note else ''}"
+
+    def select(self, address: Address, extend: bool = False):
+        if self.editing:
+            return
+        self.grid.anchor = (self.grid.anchor or self.grid.cursor) if extend else None
+        self.grid.cursor = address
+        self.last_match = None
+        self.message = ""
+        self.app.invalidate()
+
+    def select_cell(self, address: Address, extend: bool = False):
+        if self.busy or not (0 <= address[0] < ROWS and 0 <= address[1] < COLUMNS):
+            return
+        if self.editing and address != self.grid.cursor:
+            self.finish_edit(True)
+        self.select(address, extend)
+
+    def move(self, rows: int, columns: int, extend: bool = False):
+        if self.busy:
+            return
+        row, column = self.grid.cursor
+        self.select((max(0, min(ROWS-1, row+rows)), max(0, min(COLUMNS-1, column+columns))), extend)
+
+    def begin_edit(self, replacement: str | None = None):
+        if self.busy:
+            return
+        if self.editing:
+            self.app.layout.focus(self.field)
+            return
+        value = self.sheet.raw(self.grid.cursor) if replacement is None else replacement
+        self.field.buffer.reset(Document(value, len(value)))
+        self.grid.anchor = None
+        self.editing = True
+        self.app.layout.focus(self.field)
+
+    def finish_edit(self, commit: bool, rows: int = 0, columns: int = 0):
+        if not self.editing:
+            return
+        if commit:
+            self.sheet.edit(self.grid.cursor, self.field.text)
+        self.editing = False
+        self.app.layout.focus(self.grid)
+        self.move(rows, columns)
+
+    def history(self, redo: bool):
+        address = self.sheet.redo() if redo else self.sheet.undo()
+        if address is not None:
+            self.select(address)
+            self.message = "Redid cell edit" if redo else "Undid cell edit"
+
+    def start(self, operation: Callable[[], Awaitable[object]]):
+        if self.busy:
+            return
+        if self.editing:
+            self.finish_edit(True)
+        self.busy = True
+
+        async def run():
+            try:
+                await operation()
+            except (OSError, ValueError, RecursionError) as exc:
+                self.message = f"Could not complete action. {exc}"
+            finally:
+                self.busy = False
+                self.app.invalidate()
+
+        self.app.create_background_task(run())
+
+    async def ask(self, title: str, prompt: str, buttons: tuple[str, ...],
+                  *, value: str | None = None, path: bool = False) -> str | None:
+        result = await self.dialogs.form(title, prompt, buttons, (("", value),) if value is not None else (), paths=path)
+        return (result[1][0] if value is not None else result[0]) if result else None
+
+    def replace_sheet(self, sheet: Sheet):
+        self.tabs[self.active] = SheetTab(sheet)
+        self.switch_sheet(self.active)
+
+    def switch_sheet(self, index: int):
+        tab = self.tabs[self.active]
+        if index != self.active:
+            tab.cursor, tab.anchor, tab.scroll = self.grid.cursor, self.grid.anchor, (self.grid.top, self.grid.left)
+        self.active = index
+        tab = self.tabs[index]
+        self.select(tab.cursor)
+        self.grid.anchor = tab.anchor
+        self.grid.top, self.grid.left = tab.scroll
+        self.raster.viewport.clear()
+        self.raster_frame = self.raster_key = None
+
+    def add_sheet(self, sheet: Sheet, recovery: Path | None = None):
+        tab = SheetTab(sheet)
+        tab.recovery.original = recovery
+        self.tabs.append(tab)
+        self.switch_sheet(len(self.tabs)-1)
+
+    async def save(self, save_as: bool = False) -> bool:
+        path = self.sheet.path
+        if path is None or save_as:
+            source = self.sheet.source
+            suggested = source.with_suffix(".ssheet") if source else Path("Untitled.ssheet")
+            if source is not None and source.suffix.lower() == ".bak":
+                suggested = source.with_suffix("")
+            default = str(suggested)
+            value = await self.ask("Save sheet", "File path (.ssheet)", ("Save", "Cancel"), value=default, path=True)
+            if value is None:
+                return False
+            if not value.strip():
+                raise ValueError("Enter a file path.")
+            path = Path(value).expanduser()
+            if not path.suffix:
+                path = path.with_suffix(".ssheet")
+            if path.suffix.lower() != ".ssheet":
+                raise ValueError("Save the sheet with a .ssheet extension.")
+            path = path.resolve()
+            if any(tab.sheet is not self.sheet and tab.sheet.path == path for tab in self.tabs):
+                raise ValueError("That path is open in another sheet.")
+            if path.exists() and path != self.sheet.path:
+                if await self.ask("Replace file", f"Replace {path.name}?", ("Replace", "Cancel")) != "Replace":
+                    return False
+        self.message = f"Saved {self.sheet.save(path).name}"
+        self.recovery.clear(self.tabs[self.active].recovery, keep=self.sheet.path)
+        return True
+
+    async def confirm_changes(self) -> bool:
+        if not self.sheet.dirty:
+            return True
+        name = self.sheet.source.name if self.sheet.source else f"Untitled sheet {self.active+1}"
+        choice = await self.ask("Unsaved changes", f"Save changes to {name}?", ("Save", "Discard", "Cancel"))
+        return choice == "Discard" or (choice == "Save" and await self.save())
+
+    async def new_sheet(self):
+        if await self.confirm_changes():
+            self.recovery.clear(self.tabs[self.active].recovery)
+            self.replace_sheet(Sheet())
+            self.message = "New sheet"
+
+    async def open_sheet(self, new_tab: bool = False):
+        value = await self.ask("Open sheet", "File path (.ssheet or .csv)", ("Open", "Cancel"), value="", path=True)
+        if not value:
+            return
+        path = Path(value).expanduser().resolve()
+        for index, tab in enumerate(self.tabs):
+            if tab.sheet.source == path and (new_tab or index != self.active):
+                self.switch_sheet(index)
+                return
+        loaded = load_sheet(path)
+        saved = self.sheet.saved
+        if new_tab:
+            self.add_sheet(loaded)
+        elif await self.confirm_changes():
+            if self.sheet.saved is not saved and self.sheet.path == path:
+                loaded = load_sheet(path)
+            self.recovery.clear(self.tabs[self.active].recovery)
+            self.replace_sheet(loaded)
+        else:
+            return
+        self.message = f"Opened {path.name}" if loaded.path else f"Imported {path.name} • save as .ssheet"
+
+    async def go_to(self):
+        value = await self.ask("Go to cell", "Cell address (A1 through IV10000)", ("Go", "Cancel"),
+                               value=cell_name(self.grid.cursor))
+        if value is not None:
+            try:
+                self.select(parse_address(value))
+            except FormulaError as exc:
+                raise ValueError("Enter an address from A1 through IV10000.") from exc
+            self.message = ""
+
+    async def help(self):
+        await self.ask("SuperSheet shortcuts", HELP, ("Close",))
+
+    async def quit(self):
+        original = self.active
+        for index, tab in enumerate(self.tabs):
+            if tab.sheet.dirty:
+                if index != self.active:
+                    self.switch_sheet(index)
+                if not await self.confirm_changes():
+                    if original != self.active:
+                        self.switch_sheet(original)
+                    return
+        for tab in self.tabs:
+            self.recovery.clear(tab.recovery)
+        self.app.exit()
+
+    async def close_sheet(self):
+        if await self.confirm_changes():
+            self.recovery.clear(self.tabs[self.active].recovery)
+            self.tabs.pop(self.active)
+            if not self.tabs:
+                self.tabs.append(SheetTab(Sheet()))
+            self.active = min(self.active, len(self.tabs)-1)
+            self.switch_sheet(self.active)
+            self.message = "Sheet closed"
+
+    async def pick_sheet(self):
+        index = await self.dialogs.choose("Switch sheet", [
+            (i, f"{i+1}. {t.sheet.source.name if t.sheet.source else 'Untitled'}{' • Unsaved' if t.sheet.dirty else ''}")
+            for i, t in enumerate(self.tabs)
+        ])
+        if index is not None and index != self.active:
+            self.switch_sheet(index)
+
+    async def new_tab(self):
+        self.add_sheet(Sheet())
+        self.message = "New sheet"
+
+    async def template(self):
+        name = await self.dialogs.choose("New from template", [("blank", "Blank sheet"), ("budget", "Budget"),
+                                                                ("inventory", "Inventory")])
+        if name is not None:
+            cells = {
+                "blank": {},
+                "budget": {(0, 0): "Category", (0, 1): "Planned", (0, 2): "Actual", (0, 3): "Difference",
+                           (1, 0): "Example", (1, 1): "100", (1, 2): "90", (1, 3): "=B2-C2"},
+                "inventory": {(0, 0): "Item", (0, 1): "Quantity", (0, 2): "Unit cost", (0, 3): "Total",
+                              (1, 0): "Example", (1, 1): "2", (1, 2): "5", (1, 3): "=B2*C2"},
+            }[name]
+            sheet = Sheet(cells)
+            if cells:
+                sheet.saved = None
+            self.add_sheet(sheet)
+
+    async def export(self):
+        default = str(self.sheet.path.with_suffix(".csv")) if self.sheet.path else "Untitled.csv"
+        value = await self.ask("Export a copy", "File path (.csv or .html for printing)", ("Export", "Cancel"),
+                               value=default, path=True)
+        if value:
+            path = Path(value).expanduser().resolve()
+            if any(tab.sheet.source == path for tab in self.tabs):
+                raise ValueError("Choose a different path from the open sheet.")
+            if not path.exists() or await self.ask("Replace file", f"Replace {path.name}?", ("Replace", "Cancel")) == "Replace":
+                self.sheet.export(path)
+                self.message = f"Exported {path.name}"
+
+    def autosave_once(self):
+        for tab in self.tabs:
+            if tab.sheet.dirty:
+                source = str(tab.sheet.source or "Untitled sheet")
+                self.recovery.write(tab.recovery, tab.sheet.native_bytes(source))
+            else:
+                self.recovery.clear(tab.recovery, include_original=False)
+
+    async def recover(self):
+        exclude = {self.recovery.path(tab.recovery) for tab in self.tabs}
+        exclude.update(tab.recovery.original for tab in self.tabs if tab.recovery.original is not None)
+        path = await self.dialogs.choose("Recover autosave", self.recovery.entries(exclude))
+        if path is not None:
+            sheet = load_sheet(path)
+            sheet.source = sheet.path = sheet.saved = None
+            self.add_sheet(sheet, path)
+            self.message = "Recovered sheet. Save it to keep your changes."
+
+    def run(self):
+        def ready():
+            self.app.create_background_task(self.recovery.run(self.autosave_once, self.report))
+            if self.recovery.entries(set()):
+                self.report("Recovery snapshots available in Commands (F10).")
+
+        self.app.run(pre_run=ready)
+
+    def report(self, message: str):
+        self.message = message
+        self.app.invalidate()
+
+    def select_all(self):
+        addresses = self.sheet.occupied()
+        row = max((r for r, _ in addresses), default=0)
+        column = max((c for _, c in addresses), default=0)
+        self.select((0, 0))
+        self.grid.anchor = (row, column)
+
+    def clear(self):
+        addresses = self.sheet.occupied_in(self.grid.bounds)
+        self.sheet.edit_cells({address: "" for address in addresses if address in self.sheet.cells}, self.grid.cursor)
+        self.message = ""
+
+    def copy(self, cut: bool = False):
+        top, left, bottom, right = self.grid.bounds
+        addresses = self.sheet.occupied_in((top, left, bottom, right))
+        self.clipboard = CellBlock(bottom-top+1, right-left+1,
+                                   {(r-top, c-left): self.sheet.cell((r, c)) for r, c in addresses})
+        if cut:
+            self.sheet.edit_data(dict.fromkeys(addresses, Cell()), self.grid.cursor)
+        self.message = f"{'Cut' if cut else 'Copied'} {cell_name((top, left))}:{cell_name((bottom, right))}"
+
+    def paste(self, data: CellBlock | list[list[Cell]]):
+        if not data:
+            return
+        top, left, _, _ = self.grid.bounds
+        height, width = (data.height, data.width) if isinstance(data, CellBlock) else (len(data), max(map(len, data)))
+        if top+height > ROWS or left+width > COLUMNS:
+            self.report("Paste would extend beyond IV10000")
+            return
+        if isinstance(data, CellBlock):
+            # A blank in the copied rectangle clears the corresponding cell,
+            # including any formatting or note at the destination.
+            targets = self.sheet.occupied_in((top, left, top+height-1, left+width-1))
+            changes = dict.fromkeys(targets, Cell())
+            changes.update({(top+r, left+c): cell for (r, c), cell in data.cells.items()})
+        else:
+            changes = {(top+r, left+c): cell for r, row in enumerate(data) for c, cell in enumerate(row)}
+        self.sheet.edit_data(changes, (top, left))
+        self.report(f"Pasted into {cell_name((top, left))}")
+
+    def paste_terminal(self, text: str):
+        if "\t" not in text:
+            self.begin_edit(text)
+            return
+        try:
+            rows = csv.reader(StringIO(text, newline=""), delimiter="\t", strict=True)
+            self.paste([[Cell(raw) for raw in row] for row in rows])
+        except csv.Error as exc:
+            self.report(f"Invalid tab-separated data: {exc}")
+
+    def match(self) -> tuple[Address, Match[str]] | None:
+        pattern = literal_pattern(*self.search)
+        cursor = self.grid.cursor
+        last = self.last_match
+        start = last[-1] if last and last[:4] == (self.sheet, self.sheet.revision, cursor, self.search) else 0
+        addresses = sorted(self.sheet.cells)
+        split = bisect_left(addresses, cursor)
+        for address in chain(addresses[split:], addresses[:split]):
+            match = pattern.search(self.sheet.raw(address), start if address == cursor else 0)
+            if match:
+                return address, match
+        if start and (match := pattern.search(self.sheet.raw(cursor))):
+            return cursor, match
+        return None
+
+    def show_match(self, address: Address, match: Match[str]):
+        self.select(address)
+        self.last_match = self.sheet, self.sheet.revision, address, self.search, match.end()
+        self.message = f"Found in {cell_name(address)} at character {match.start()+1} • F3 for next"
+
+    def find_next(self):
+        if not self.search[0]:
+            self.start(self.find)
+            return
+        result = self.match()
+        if result is None:
+            self.message = "No matches in this sheet"
+        else:
+            self.show_match(*result)
+
+    async def find(self):
+        form = await search_form(self.dialogs, self.search)
+        if form:
+            self.search = form[1]
+            self.last_match = None
+            self.find_next()
+
+    async def replace_text(self):
+        form = await search_form(self.dialogs, self.search, replace=True)
+        if not form:
+            return
+        action, self.search, replacement = form
+        replacement = normalized(replacement)
+        pattern = literal_pattern(*self.search)
+        if action == "Replace all":
+            changed = {}
+            count = 0
+            for address, text in self.sheet.cells.items():
+                value, matches = pattern.subn(lambda _: replacement, text)
+                if matches:
+                    changed[address] = value
+                    count += matches
+            self.sheet.edit_cells(changed, self.grid.cursor)
+            self.message = f"Replaced {count} occurrences in {len(changed)} cells"
+            return
+        result = self.match()
+        if result is None:
+            self.message = "No matches in this sheet"
+            return
+        address, match = result
+        self.show_match(address, match)
+        if await self.ask("Replace this occurrence?", f"Replace “{match.group()}” in {cell_name(address)}?",
+                          ("Replace", "Cancel")) == "Replace":
+            text = self.sheet.raw(address)
+            self.sheet.edit(address, text[:match.start()] + replacement + text[match.end():])
+            self.last_match = self.sheet, self.sheet.revision, address, self.search, match.start()+len(replacement)
+            self.message = f"Replaced one occurrence in {cell_name(address)}"
+
+    async def sort_rows(self):
+        top, left, bottom, right = self.grid.bounds
+        if top == bottom:
+            raise ValueError("Select a range spanning at least two rows.")
+        pivot = self.grid.cursor[1]
+        order = await self.dialogs.choose("Sort rows by column " + cell_name((0, pivot))[:-1],
+                                          [("asc", "Ascending"), ("desc", "Descending")])
+        if order is None:
+            return
+        keys = {row: self.sheet.value((row, pivot)) for row in range(top, bottom+1)}
+        numbers = [row for row, value in keys.items() if isinstance(value, float)]
+        text = [row for row, value in keys.items() if isinstance(value, str)]
+        other = [row for row, value in keys.items() if value is None or isinstance(value, CellError)]
+        descending = order == "desc"
+        ordered = (sorted(numbers, key=lambda row: cast(float, keys[row]), reverse=descending)
+                   + sorted(text, key=lambda row: cast(str, keys[row]).casefold(), reverse=descending) + other)
+        edits = {(target, column): self.sheet.cell((source, column))
+                 for target, source in enumerate(ordered, top) if target != source for column in range(left, right+1)}
+        self.sheet.edit_data(edits, self.grid.cursor)
+        self.message = f"Sorted {len(ordered)} rows"
+
+    def format_cells(self, **changes):
+        top, left, bottom, right = self.grid.bounds
+        edits = {}
+        for row in range(top, bottom+1):
+            for column in range(left, right+1):
+                cell = self.sheet.cell((row, column))
+                properties = replace(cell.properties, **changes)
+                if properties != cell.properties:
+                    edits[row, column] = replace(cell, properties=properties)
+        self.sheet.edit_data(edits, self.grid.cursor)
+        self.message = "Cell formatting updated"
+
+    def toggle_style(self, attribute: str):
+        self.format_cells(**{attribute: not getattr(self.sheet.cell(self.grid.cursor).properties, attribute)})
+
+    async def number_format(self):
+        choice = await self.dialogs.choose("Number format for selection", list(NUMBER_FORMATS.items()))
+        if choice:
+            self.format_cells(number=choice)
+
+    async def note(self):
+        address = self.grid.cursor
+        cell = self.sheet.cell(address)
+        form = await self.dialogs.form("Cell note", "Tab moves to Save. Clear the note to remove it.",
+                                       ("Save", "Cancel"), ((cell_name(address), cell.properties.note),), multiline=True)
+        if form:
+            note = replace(cell.properties, note=form[1][0])
+            self.sheet.edit_data({address: replace(cell, properties=note)}, address)
+            self.message = f"Note updated for {cell_name(address)}"
+
+    async def insert_date(self):
+        self.sheet.edit(self.grid.cursor, date.today().isoformat())
+        self.message = f"Date inserted in {cell_name(self.grid.cursor)}"
+
+    async def spelling(self):
+        fields = [(address, f"Cell {cell_name(address)}", raw) for address, raw in sorted(self.sheet.cells.items())
+                  if not raw.startswith("=") and isinstance(self.sheet.value(address), str)]
+
+        def correct(address: Address, value: str):
+            self.select(address)
+            self.sheet.edit(address, value)
+
+        count = await check_spelling(self.dialogs, self.recovery.directory.parent / "dictionary.txt", fields, correct)
+        self.message = f"Spelling complete • {count} corrections" if count is not None else "Spelling check stopped"
+
+    async def commands(self):
+        commands = [
+            (self.new_tab, "New sheet in a tab"), (self.template, "New from template"),
+            (lambda: self.open_sheet(new_tab=True), "Open sheet in a tab"), (self.pick_sheet, "Switch sheet"),
+            (self.close_sheet, "Close sheet"), (lambda: self.save(save_as=True), "Save as   F4"),
+            (self.export, "Export a copy / print"), (self.recover, "Recover autosave"),
+            (self.find, "Find   Ctrl+F"), (self.replace_text, "Replace   F8"), (self.sort_rows, "Sort selected rows"),
+            (self.number_format, "Number format for selection"), (self.note, "Edit cell note"),
+            (self.insert_date, "Insert today's date"),
+            (self.spelling, "Check spelling in text cells"),
+            (self.help, "Help   F1"),
+        ]
+        command = await self.dialogs.choose("SuperSheet commands", commands)
+        if command:
+            await command()
+
+    def true_render(self):
+        if not self.busy:
+            self.raster.toggle(self.app)
+            if not self.raster.enabled:
+                self.raster_frame = self.raster_key = None
+
+    def preview(self):
+        from .raster_preview import sheet_scene
+
+        sheet = self.sheet.with_draft(self.grid.cursor, self.field.text) if self.editing else self.sheet
+        open_view(self.app, self.root.floats, lambda _: sheet_scene(sheet, (0, 0), None), "SuperSheet preview")
+
+    def raster_scene(self) -> tuple[object, Scene]:
+        from .raster_preview import sheet_scene
+
+        draft = self.field.text if self.editing else None
+        cursor = self.grid.cursor
+        bounds = self.grid.bounds
+        key = (self.sheet, self.sheet.revision, cursor, draft, bounds)
+        if self.raster_frame is None or key != self.raster_key:
+            sheet = self.sheet.with_draft(cursor, draft) if draft is not None else self.sheet
+            self.raster_frame = sheet_scene(sheet, cursor, self.select_cell, bounds)
+            self.raster_key = key
+        return self.sheet, self.raster_frame
+
+    def bindings(self) -> KeyBindings:
+        keys = KeyBindings()
+        idle = Condition(lambda: not self.editing and not self.busy and self.app.layout.has_focus(self.grid))
+        editing = Condition(lambda: self.editing and not self.busy and self.app.layout.has_focus(self.field))
+        modal = Condition(lambda: self.dialogs.cancel is not None)
+        keys.add("escape", "p", filter=idle | editing)(lambda event: self.true_render())
+        self.raster.add_bindings(keys, idle | editing)
+
+        @keys.add("c-p", filter=idle | editing)
+        def preview(event):
+            self.preview()
+
+        for key, command in (
+            ("c-n", self.new_sheet), ("c-o", self.open_sheet), ("c-s", self.save),
+            ("f4", lambda: self.save(save_as=True)), ("c-q", self.quit), ("c-g", self.go_to), ("f1", self.help),
+            ("c-f", self.find), ("f8", self.replace_text), ("f10", self.commands),
+        ):
+            def launch(event, action=command):
+                self.start(action)
+            keys.add(key, filter=idle | editing)(launch)
+
+        for key, rows, columns in (
+            ("up", -1, 0), ("down", 1, 0), ("left", 0, -1), ("right", 0, 1),
+            ("tab", 0, 1), ("s-tab", 0, -1), ("enter", 1, 0),
+            ("pageup", -1, 0), ("pagedown", 1, 0),
+        ):
+            def navigate(event, dy=rows, dx=columns, page=key.startswith("page")):
+                self.move(dy * (self.grid.height if page else 1), dx)
+            keys.add(key, filter=idle)(navigate)
+
+        for key, rows, columns in (("s-up", -1, 0), ("s-down", 1, 0), ("s-left", 0, -1), ("s-right", 0, 1)):
+            def extend(event, dy=rows, dx=columns):
+                self.move(dy, dx, extend=True)
+            keys.add(key, filter=idle)(extend)
+
+        @keys.add("c-home", filter=idle)
+        def first(event):
+            self.select((0, 0))
+
+        @keys.add("home", filter=idle)
+        def first_column(event):
+            self.select((self.grid.cursor[0], 0))
+
+        @keys.add("f2", filter=idle)
+        def edit(event):
+            self.begin_edit()
+
+        @keys.add(Keys.Any, filter=idle)
+        def type_text(event):
+            if event.data.isprintable():
+                self.begin_edit(event.data)
+
+        @keys.add(Keys.BracketedPaste, filter=idle)
+        def paste_terminal(event):
+            self.paste_terminal(event.data)
+
+        @keys.add("c-a", filter=idle)
+        def select_grid(event):
+            self.select_all()
+
+        @keys.add("c-c", filter=idle)
+        def copy(event):
+            self.copy()
+
+        @keys.add("c-x", filter=idle)
+        def cut(event):
+            self.copy(cut=True)
+
+        @keys.add("c-v", filter=idle)
+        def paste(event):
+            if self.clipboard is not None:
+                self.paste(self.clipboard)
+
+        @keys.add("c-b", filter=idle)
+        def bold(event):
+            self.toggle_style("bold")
+
+        @keys.add("c-u", filter=idle)
+        def underline(event):
+            self.toggle_style("underline")
+
+        @keys.add("escape", "i", filter=idle)
+        def italic(event):
+            self.toggle_style("italic")
+
+        @keys.add("f3", filter=idle)
+        def next_match(event):
+            self.find_next()
+
+        @keys.add("delete", filter=idle)
+        @keys.add("backspace", filter=idle)
+        def clear(event):
+            self.clear()
+
+        @keys.add("c-z", filter=idle)
+        def undo(event):
+            self.history(False)
+
+        @keys.add("c-y", filter=idle)
+        def redo(event):
+            self.history(True)
+
+        @keys.add("enter", filter=editing)
+        def commit(event):
+            self.finish_edit(True, rows=1)
+
+        @keys.add("tab", filter=editing)
+        def commit_next(event):
+            self.finish_edit(True, columns=1)
+
+        @keys.add("escape", "enter", filter=editing)
+        def add_line(event):
+            self.field.buffer.insert_text("\n")
+
+        @keys.add("escape", filter=modal, eager=True)
+        def dismiss(event):
+            if self.dialogs.cancel:
+                self.dialogs.cancel()
+
+        @keys.add("escape", filter=editing)
+        def cancel(event):
+            self.finish_edit(False)
+
+        @keys.add("c-a", filter=editing | modal)
+        def select_all(event):
+            buffer = event.current_buffer
+            if buffer.text:
+                buffer.cursor_position = len(buffer.text)
+                buffer.selection_state = SelectionState(original_cursor_position=0)
+                buffer.selection_state.enter_shift_mode()
+
+        return keys

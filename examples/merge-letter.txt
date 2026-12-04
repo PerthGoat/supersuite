@@ -1,0 +1,9 @@
+Dear {{name}},
+
+Thank you for joining our writing workshop in {{city}}.
+Your session begins on {{date}}.
+
+We look forward to reading your work.
+
+Sincerely,
+The workshop team
