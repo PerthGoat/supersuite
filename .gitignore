@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.venv/
+test-output/
+*.bak
+reference/manual/
+reference/readme/
+reference/solaris/
+reference/wp8gui.pdf
