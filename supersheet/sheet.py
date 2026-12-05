@@ -13,6 +13,7 @@ from itertools import chain
 from pathlib import Path
 
 from suite_files import atomic_write
+from superwrite.objects import EmbeddedImage
 
 from .formulas import (
     COLUMNS, NUMERIC, ROWS, Address, CellError, Formula, FormulaError, Scalar, cell_name, finite, parse_address,
@@ -30,16 +31,17 @@ class CellProperties:
     italic: bool = False
     underline: bool = False
     note: str = ""
+    strike: bool = False
 
     def validate(self):
         if not isinstance(self.number, str) or self.number not in NUMBER_FORMATS:
             raise ValueError("Invalid cell number format.")
-        if any(type(value) is not bool for value in (self.bold, self.italic, self.underline)) or not isinstance(self.note, str):
+        if any(type(value) is not bool for value in (self.bold, self.italic, self.underline, self.strike)) or not isinstance(self.note, str):
             raise ValueError("Invalid cell properties.")
 
     def style(self) -> str:
         return " ".join(key for key, enabled in (("bold", self.bold), ("italic", self.italic),
-                                                 ("underline", self.underline)) if enabled)
+                                                 ("underline", self.underline), ("strike", self.strike)) if enabled)
 
     def format_number(self, value: float) -> str:
         if self.number == "decimal":
@@ -58,11 +60,12 @@ DEFAULT_PROPERTIES = CellProperties()
 class Cell:
     raw: str = ""
     properties: CellProperties = DEFAULT_PROPERTIES
+    image: EmbeddedImage | None = None
 
 
 EMPTY_CELL = Cell()
 Edit = tuple[Address, dict[Address, Cell], dict[Address, Cell]]
-SheetState = tuple[dict[Address, str], dict[Address, CellProperties]]
+SheetState = tuple[dict[Address, str], dict[Address, CellProperties], dict[Address, EmbeddedImage]]
 
 
 def normalized(text: str) -> str:
@@ -71,11 +74,13 @@ def normalized(text: str) -> str:
 
 class Sheet:
     def __init__(self, cells: dict[Address, str] | None = None, path: Path | None = None,
-                 properties: dict[Address, CellProperties] | None = None):
+                 properties: dict[Address, CellProperties] | None = None,
+                 images: dict[Address, EmbeddedImage] | None = None):
         self.cells = {address: normalized(text) for address, text in (cells or {}).items() if text}
         self.path = path
         self.source = path
         self.properties = {address: style for address, style in (properties or {}).items() if style != DEFAULT_PROPERTIES}
+        self.images = dict(images or {})
         self.saved: SheetState | None = self.snapshot()
         self.cache: dict[Address, Value] = {}
         self.revision = 0
@@ -84,10 +89,10 @@ class Sheet:
 
     @property
     def dirty(self) -> bool:
-        return self.saved != (self.cells, self.properties)
+        return self.saved != (self.cells, self.properties, self.images)
 
     def snapshot(self) -> SheetState:
-        return self.cells.copy(), self.properties.copy()
+        return self.cells.copy(), self.properties.copy(), self.images.copy()
 
     def raw(self, address: Address) -> str:
         return self.cells.get(address, "")
@@ -95,23 +100,25 @@ class Sheet:
     def cell(self, address: Address) -> Cell:
         raw = self.raw(address)
         properties = self.properties.get(address, DEFAULT_PROPERTIES)
-        return Cell(raw, properties) if raw or properties is not DEFAULT_PROPERTIES else EMPTY_CELL
+        image = self.images.get(address)
+        return Cell(raw, properties, image) if raw or properties is not DEFAULT_PROPERTIES or image else EMPTY_CELL
 
     def occupied(self) -> set[Address]:
-        return self.cells.keys() | self.properties.keys()
+        return self.cells.keys() | self.properties.keys() | self.images.keys()
 
     def occupied_in(self, bounds: tuple[int, int, int, int]) -> set[Address]:
         top, left, bottom, right = bounds
-        if (bottom-top+1)*(right-left+1) <= len(self.cells)+len(self.properties):
+        if (bottom-top+1)*(right-left+1) <= len(self.cells)+len(self.properties)+len(self.images):
             return {(r, c) for r in range(top, bottom+1) for c in range(left, right+1)
-                    if (r, c) in self.cells or (r, c) in self.properties}
-        return {(r, c) for r, c in chain(self.cells, self.properties) if top <= r <= bottom and left <= c <= right}
+                    if (r, c) in self.cells or (r, c) in self.properties or (r, c) in self.images}
+        return {(r, c) for r, c in chain(self.cells, self.properties, self.images) if top <= r <= bottom and left <= c <= right}
 
     def with_draft(self, address: Address, text: str) -> Sheet:
         """Calculate against an in-progress input without committing or touching undo."""
         draft = copy(self)
         draft.cells = self.cells.copy()
         draft.properties = self.properties.copy()
+        draft.images = self.images.copy()
         draft.cache = {}
         draft.undo_stack = self.undo_stack.copy()
         draft.redo_stack = self.redo_stack.copy()
@@ -131,6 +138,10 @@ class Sheet:
                 self.properties[address] = cell.properties
             else:
                 self.properties.pop(address, None)
+            if cell.image is not None:
+                self.images[address] = cell.image
+            else:
+                self.images.pop(address, None)
         self.cache.clear()
         self.revision += 1
 
@@ -209,10 +220,17 @@ class Sheet:
         return result
 
     def native_bytes(self, recovery_source: str | None = None) -> bytes:
-        data = {"format": "supersheet", "version": 2 if self.properties else 1,
+        version = 2 if self.properties else 1
+        if self.images or any(props.strike for props in self.properties.values()):
+            version = 3
+        data = {"format": "supersheet", "version": version,
                 "cells": {cell_name(address): value for address, value in sorted(self.cells.items())}}
         if self.properties:
-            data["properties"] = {cell_name(address): asdict(props) for address, props in sorted(self.properties.items())}
+            data["properties"] = {cell_name(address): {key: value for key, value in asdict(props).items()
+                                                      if key != "strike" or value}
+                                  for address, props in sorted(self.properties.items())}
+        if self.images:
+            data["images"] = {cell_name(address): asdict(image) for address, image in sorted(self.images.items())}
         if recovery_source is not None:
             data["recovery_source"] = recovery_source
         return (json.dumps(data, ensure_ascii=True, indent=2) + "\n").encode("utf-8")
@@ -239,7 +257,9 @@ class Sheet:
                          '<style>body{font:14px system-ui}table{border-collapse:collapse}'
                          'td{border:1px solid #aaa;padding:.3em;white-space:pre-wrap;overflow-wrap:anywhere}'
                          'tr{break-inside:avoid}.bold{font-weight:bold}.italic{font-style:italic}'
-                         '.underline{text-decoration:underline}.number{text-align:right}</style><table>')
+                         '.underline{text-decoration:underline}.strike{text-decoration:line-through}'
+                         '.underline.strike{text-decoration:underline line-through}'
+                         '.number{text-align:right}</style><table>')
         writer = csv.writer(output)
         for row in range(last_row + 1):
             values = [self.value((row, column)) for column in range(last_column + 1)]
@@ -260,6 +280,9 @@ class Sheet:
                     else:
                         label = value.value if isinstance(value, CellError) else value or ""
                     safe = escape(str(label))
+                    image = self.images.get((row, column))
+                    if image is not None:
+                        safe += image.html()
                     output.write(f'<td class="{style}">{safe}</td>' if style else f"<td>{safe}</td>")
                 output.write("</tr>\n")
         if kind == ".html":
@@ -290,7 +313,7 @@ def load_sheet(path: Path) -> Sheet:
         raise ValueError("Open a .ssheet or .csv file.")
     data = json.loads(path.read_text(encoding="utf-8-sig"))
     if (not isinstance(data, dict) or data.get("format") != "supersheet"
-            or type(data.get("version")) is not int or data["version"] not in (1, 2)
+            or type(data.get("version")) is not int or data["version"] not in (1, 2, 3)
             or not isinstance(data.get("cells"), dict)):
         raise ValueError("This is not a supported SuperSheet file.")
     cells = {}
@@ -316,7 +339,21 @@ def load_sheet(path: Path) -> Sheet:
         except (FormulaError, TypeError, ValueError) as exc:
             raise ValueError(f"Invalid cell properties at {name!r}.") from exc
         properties[address] = props
-    sheet = Sheet(cells, None if backup else path, properties)
+    images = {}
+    values = data.get("images", {})
+    if not isinstance(values, dict):
+        raise ValueError("Invalid cell images.")
+    for name, value in values.items():
+        try:
+            address = parse_address(name)
+            if address in images or not isinstance(value, dict):
+                raise ValueError("Invalid or duplicate cell image.")
+            image = EmbeddedImage(**value)
+            image.validate()
+        except (FormulaError, TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid cell image at {name!r}. {exc}") from exc
+        images[address] = image
+    sheet = Sheet(cells, None if backup else path, properties, images)
     if backup:
         sheet.saved = None
         sheet.source = path

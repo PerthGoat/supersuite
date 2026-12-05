@@ -32,7 +32,8 @@ from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import Button, Dialog, Label, MenuContainer, MenuItem, RadioList, TextArea
 
-from terminal_ui import SuiteLayout, action_text, create_terminal_output, refresh_terminal_background
+from terminal_ui import (SPECIAL_CHARACTERS, TEXT_CASES, SuiteLayout, action_text, create_terminal_output,
+                         refresh_terminal_background)
 from true_render import InlineRender, Scene
 
 from . import default_config_dir
@@ -40,7 +41,7 @@ from .font_picker import FontPicker
 from .formats import atomic_write, export_document, load_document, save_document
 from .model import Page, Paragraph, RichDocument, TextStyle
 from .canvas import ObjectCanvas
-from .objects import BORDERS, FLOWS, DocumentObject, compose, import_image, moved_position
+from .objects import BORDERS, FLOWS, DocumentObject, compose, image_height, import_image, moved_position
 from .raster_preview import DocumentPages
 from .system_fonts import system_font_families
 
@@ -882,8 +883,7 @@ class SuperWrite:
             path, columns = result[1]
             encoded, (pw, ph) = import_image(path)
             width = int(columns)
-            # Most terminal cells are about twice as tall as they are wide.
-            height = max(3, min(100, round(width*ph/pw/2)))
+            height = image_height(width, pw, ph)
             self.validate_geometry(width, height, 0, 0)
             self.show_object(DocumentObject(kind="image", name=Path(path).name, anchor=self.doc.cursor,
                                            width=width, height=height, border="none", image=encoded))
@@ -1387,7 +1387,7 @@ class SuperWrite:
         if start == end:
             self.notify("Select the text to change first")
             return
-        name = await self.choose("Change case", [(v, v.title()) for v in ("upper", "lower", "title", "swapcase")])
+        name = await self.choose("Change case", TEXT_CASES)
         if name:
             value = getattr(self.doc.text[start:end], name)()
             self.insert(value)
@@ -1433,10 +1433,7 @@ class SuperWrite:
         self.sync()
 
     async def symbol(self):
-        value = await self.choose("Special character", [(v, f"{v}   {name}") for v, name in [
-            ("—", "Em dash"), ("–", "En dash"), ("…", "Ellipsis"), ("©", "Copyright"), ("®", "Registered"),
-            ("™", "Trademark"), ("°", "Degree"), ("±", "Plus/minus"), ("½", "One half"), ("€", "Euro"),
-            ("£", "Pound"), ("\u00a0", "Nonbreaking space")]])
+        value = await self.choose("Special character", SPECIAL_CHARACTERS)
         if value:
             self.insert(value)
 

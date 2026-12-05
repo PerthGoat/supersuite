@@ -10,11 +10,13 @@ import re
 import textwrap
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
+from html import escape
 from itertools import groupby
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from PIL import Image, ImageOps
+from prompt_toolkit.formatted_text import StyleAndTextTuples
 from prompt_toolkit.utils import get_cwidth
 
 from true_render import FontFace, font
@@ -109,6 +111,7 @@ def nearest_color(r: int, g: int, b: int) -> tuple[int, int, int]:
 
 
 Cell = tuple[str, str]  # character, prompt_toolkit style (also used by HTML export)
+IMAGE_BACKGROUND = "#203b50"
 RASTER_COLUMNS = 12  # subdivisions of one terminal column
 RASTER_UNIT = 0.6  # raster pixels per subdivision, calibrated to 12 pt Courier New
 CONTINUATION = "\0"  # remaining width of a scaled glyph
@@ -130,34 +133,87 @@ def object_cells(item: DocumentObject) -> tuple[tuple[Cell, ...], ...]:
     return _render_object(replace(item, anchor=0, x=0, y=0, flow="square", name=""))
 
 
+@dataclass(frozen=True)
+class EmbeddedImage:
+    data: str
+    alt: str
+    width: int
+    height: int
+
+    def validate(self):
+        if not isinstance(self.data, str) or not isinstance(self.alt, str):
+            raise ValueError("Invalid embedded image or alternative text.")
+        if type(self.width) is not int or type(self.height) is not int or not (
+            4 <= self.width <= 200 and 3 <= self.height <= 100
+        ):
+            raise ValueError("Image width must be 4–200 and height 3–100 terminal cells.")
+        decode_image(self.data)
+
+    def fit(self, width: int, height: int) -> tuple[int, int]:
+        scale = min(1, width/self.width, height/self.height)
+        return max(1, round(self.width*scale)), max(1, round(self.height*scale))
+
+    def terminal_row(self, width: int, height: int, y: int) -> StyleAndTextTuples:
+        return [(f"{color} bg:{IMAGE_BACKGROUND} nobold noitalic nounderline nostrike", char)
+                for char, color in image_cells(self.data, width, height)[y]]
+
+    def plain_lines(self) -> list[str]:
+        return ["".join(char for char, _ in row) for row in image_cells(self.data, self.width, self.height)]
+
+    def html(self) -> str:
+        rows = ["".join(f'<span style="color:{color}">{escape("".join(char for char, _ in run))}</span>'
+                        for color, run in groupby(row, lambda cell: cell[1]))
+                for row in image_cells(self.data, self.width, self.height)]
+        label = escape(self.alt or "Embedded image", quote=True)
+        content = "\n".join(rows)
+        return (f'<pre role="img" aria-label="{label}" style="background:{IMAGE_BACKGROUND};'
+                'color:#ffffff;font:normal 1em/1.15 monospace;white-space:pre;'
+                f'width:fit-content;max-width:100%;overflow:auto;text-align:left">{content}</pre>')
+
+
+def image_height(width: int, source_width: int, source_height: int) -> int:
+    if not 4 <= width <= 200:
+        raise ValueError("Image width must be 4–200 terminal columns.")
+    # Most terminal cells are about twice as tall as they are wide.
+    return max(3, min(100, round(width*source_height/source_width/2)))
+
+
+@lru_cache(maxsize=16)
+def image_cells(data: str, width: int, height: int) -> tuple[tuple[Cell, ...], ...]:
+    source = decode_image(data)
+    background = Image.new("RGBA", source.size, IMAGE_BACKGROUND)
+    background.alpha_composite(source)
+    resized = background.convert("RGB").resize((width, height), Image.Resampling.LANCZOS)
+    pixels = [cast(tuple[int, int, int], resized.getpixel((x, y))) for y in range(height) for x in range(width)]
+    values = [[float(c) for c in rgb] for rgb in pixels]
+    cells: list[list[Cell]] = [[(" ", "") for _ in range(width)] for _ in range(height)]
+    ramp = " .:-=+*#%@"
+    for y in range(height):
+        direction = 1 if y % 2 == 0 else -1
+        for x in (range(width) if direction == 1 else range(width-1, -1, -1)):
+            index = y*width+x
+            rgb = tuple(max(0, min(255, round(c))) for c in values[index])
+            color = nearest_color(*rgb)
+            luminance = .2126*pixels[index][0] + .7152*pixels[index][1] + .0722*pixels[index][2]
+            char = ramp[min(len(ramp)-1, round(luminance / 255 * (len(ramp)-1)))]
+            cells[y][x] = char, "#%02x%02x%02x" % color
+            error = [values[index][c]-color[c] for c in range(3)]
+            for dx, dy, weight in ((direction, 0, 7/16), (-direction, 1, 3/16), (0, 1, 5/16), (direction, 1, 1/16)):
+                nx, ny = x+dx, y+dy
+                if 0 <= nx < width and ny < height:
+                    for c in range(3):
+                        values[ny*width+nx][c] += error[c]*weight
+    return tuple(tuple(row) for row in cells)
+
+
 @lru_cache(maxsize=16)
 def _render_object(item: DocumentObject) -> tuple[tuple[Cell, ...], ...]:
     inset = int(item.border != "none")
     width, height = item.width - 2*inset, item.height - 2*inset
     cells: list[list[Cell]] = [[(" ", "") for _ in range(item.width)] for _ in range(item.height)]
     if item.kind == "image":
-        source = decode_image(item.image)
-        background = Image.new("RGBA", source.size, (32, 59, 80, 255))
-        background.alpha_composite(source)
-        resized = background.convert("RGB").resize((width, height), Image.Resampling.LANCZOS)
-        pixels = [cast(tuple[int, int, int], resized.getpixel((x, y))) for y in range(height) for x in range(width)]
-        values = [[float(c) for c in rgb] for rgb in pixels]
-        ramp = " .:-=+*#%@"
-        for y in range(height):
-            direction = 1 if y % 2 == 0 else -1
-            for x in (range(width) if direction == 1 else range(width-1, -1, -1)):
-                index = y*width+x
-                rgb = tuple(max(0, min(255, round(c))) for c in values[index])
-                color = nearest_color(*rgb)
-                luminance = .2126*pixels[index][0] + .7152*pixels[index][1] + .0722*pixels[index][2]
-                char = ramp[min(len(ramp)-1, round(luminance / 255 * (len(ramp)-1)))]
-                cells[y+inset][x+inset] = (char, "#%02x%02x%02x" % color)
-                error = [values[index][c]-color[c] for c in range(3)]
-                for dx, dy, weight in ((direction, 0, 7/16), (-direction, 1, 3/16), (0, 1, 5/16), (direction, 1, 1/16)):
-                    nx, ny = x+dx, y+dy
-                    if 0 <= nx < width and ny < height:
-                        for c in range(3):
-                            values[ny*width+nx][c] += error[c]*weight
+        for y, row in enumerate(image_cells(item.image, width, height), inset):
+            cells[y][inset:inset+width] = row
     else:
         lines = []
         # Terminal-wide glyphs are represented by one '?' to retain cell geometry.

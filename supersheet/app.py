@@ -27,8 +27,8 @@ from prompt_toolkit.styles import Style
 from prompt_toolkit.widgets import TextArea
 
 from suite_files import Recovery, RecoveryStore
-from terminal_ui import (SuiteDialogs, SuiteLayout, action_text, check_spelling, create_terminal_output, literal_pattern,
-                         refresh_terminal_background, search_form)
+from terminal_ui import (SPECIAL_CHARACTERS, TEXT_CASES, SuiteDialogs, SuiteLayout, action_text, check_spelling,
+                         create_terminal_output, literal_pattern, refresh_terminal_background, search_form)
 from true_render import InlineRender, Scene, open_view
 
 from .formulas import COLUMNS, ROWS, Address, CellError, FormulaError, cell_name, parse_address
@@ -82,12 +82,14 @@ HELP = (
     "Alt+P              Toggle live trueRender\n"
     "Alt+M              Switch trueRender between split and full pane\n"
     "Ctrl+P             Open read-only preview\n"
-    "F10                Commands including tabs, export and recovery\n"
+    "F10                Commands including images, export and recovery\n"
     "Ctrl+Q             Quit\n\n"
     "Start formulas with =, for example =A2*B2 or\n"
     "=SUM(C2:C8). Use +, -, *, / and parentheses.\n"
     "Functions include SUM, AVERAGE, MIN, MAX and COUNT.\n"
-    "Start a value with an apostrophe to keep it as text."
+    "Start a value with an apostrophe to keep it as text.\n\n"
+    "Embed a color ASCII image in the selected cell. Cut and paste\n"
+    "the cell to move it. Save as .ssheet or export ASCII to HTML."
 )
 
 
@@ -192,8 +194,12 @@ class SuperSheet:
         if (top, left) != (bottom, right):
             return f"  {cell_name((top, left))}:{cell_name((bottom, right))} selected"
         value = self.sheet.value(self.grid.cursor)
-        props = self.sheet.cell(self.grid.cursor).properties
+        cell = self.sheet.cell(self.grid.cursor)
+        props = cell.properties
         label = "Blank" if value is None else value_text(value, props)
+        if cell.image is not None:
+            image = f"Image: {visible_text(cell.image.alt or 'embedded image')}"
+            label = image if value is None else f"{label}   • {image}"
         return f"  {cell_name(self.grid.cursor)}   │   {label}{'   • Note' if props.note else ''}"
 
     def select(self, address: Address, extend: bool = False):
@@ -419,8 +425,9 @@ class SuperSheet:
             self.add_sheet(sheet)
 
     async def export(self):
-        default = str(self.sheet.path.with_suffix(".csv")) if self.sheet.path else "Untitled.csv"
-        value = await self.ask("Export a copy", "File path (.csv or .html for printing)", ("Export", "Cancel"),
+        suffix = ".html" if self.sheet.images else ".csv"
+        default = str((self.sheet.path or Path("Untitled")).with_suffix(suffix))
+        value = await self.ask("Export a copy", "File path (.csv for values or .html with images)", ("Export", "Cancel"),
                                value=default, path=True)
         if value:
             path = Path(value).expanduser().resolve()
@@ -633,6 +640,43 @@ class SuperSheet:
         self.sheet.edit(self.grid.cursor, date.today().isoformat())
         self.message = f"Date inserted in {cell_name(self.grid.cursor)}"
 
+    async def edit_image(self):
+        address = self.grid.cursor
+        cell = self.sheet.cell(address)
+        image = await self.dialogs.image(cell.image, max(4, self.grid.column_width-3))
+        if image is not None:
+            self.sheet.edit_data({address: replace(cell, image=image)}, address)
+            self.message = f"Image embedded in {cell_name(address)}"
+
+    async def remove_image(self):
+        address = self.grid.cursor
+        cell = self.sheet.cell(address)
+        if cell.image is None:
+            self.message = "The selected cell has no image"
+            return
+        self.sheet.edit_data({address: replace(cell, image=None)}, address)
+        self.message = f"Image removed from {cell_name(address)}"
+
+    async def change_case(self):
+        choice = await self.dialogs.choose("Change case of selected text cells", TEXT_CASES)
+        if choice is not None:
+            changes = {address: getattr(raw, choice)() for address in self.sheet.occupied_in(self.grid.bounds)
+                       if (raw := self.sheet.raw(address)) and not raw.startswith("=") and
+                       isinstance(self.sheet.value(address), str)}
+            self.sheet.edit_cells(changes, self.grid.cursor)
+            self.message = "Text case updated" if changes else "No text cells in selection"
+
+    async def symbol(self):
+        raw = self.sheet.raw(self.grid.cursor)
+        if raw.startswith("="):
+            raise ValueError("Select a text or blank cell to insert a special character.")
+        char = await self.dialogs.choose("Append special character to cell", SPECIAL_CHARACTERS)
+        if char is not None:
+            self.sheet.edit(self.grid.cursor, raw + char)
+
+    async def strikeout(self):
+        self.toggle_style("strike")
+
     async def spelling(self):
         fields = [(address, f"Cell {cell_name(address)}", raw) for address, raw in sorted(self.sheet.cells.items())
                   if not raw.startswith("=") and isinstance(self.sheet.value(address), str)]
@@ -652,8 +696,10 @@ class SuperSheet:
             (self.export, "Export a copy / print"), (self.recover, "Recover autosave"),
             (self.find, "Find   Ctrl+F"), (self.replace_text, "Replace   F8"), (self.sort_rows, "Sort selected rows"),
             (self.number_format, "Number format for selection"), (self.note, "Edit cell note"),
-            (self.insert_date, "Insert today's date"),
+            (self.change_case, "Change case of selected text cells"), (self.strikeout, "Toggle strikethrough"),
+            (self.symbol, "Insert special character"), (self.insert_date, "Insert today's date"),
             (self.spelling, "Check spelling in text cells"),
+            (self.edit_image, "Embed or edit image as color ASCII"), (self.remove_image, "Remove cell image"),
             (self.help, "Help   F1"),
         ]
         command = await self.dialogs.choose("SuperSheet commands", commands)
@@ -712,7 +758,9 @@ class SuperSheet:
             ("pageup", -1, 0), ("pagedown", 1, 0),
         ):
             def navigate(event, dy=rows, dx=columns, page=key.startswith("page")):
-                self.move(dy * (self.grid.height if page else 1), dx)
+                visible = self.grid.visible_rows
+                page_rows = visible[-1][0]-self.grid.top+1 if visible else 1
+                self.move(dy * (page_rows if page else 1), dx)
             keys.add(key, filter=idle)(navigate)
 
         for key, rows, columns in (("s-up", -1, 0), ("s-down", 1, 0), ("s-left", 0, -1), ("s-right", 0, 1)):

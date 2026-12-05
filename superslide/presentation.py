@@ -1,11 +1,14 @@
 """Wrap a slide once per terminal width and paint only the visible rows."""
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 from prompt_toolkit.data_structures import Point
 from prompt_toolkit.formatted_text import StyleAndTextTuples
 from prompt_toolkit.layout.controls import UIContent, UIControl
 from prompt_toolkit.mouse_events import MouseEvent, MouseEventType
 from prompt_toolkit.utils import get_cwidth
+
+from superwrite.objects import EmbeddedImage
+from terminal_ui import clip_cells
 
 from .deck import Slide, emphasis
 
@@ -26,6 +29,25 @@ def wrap_cells(text: str, width: int) -> Iterator[str]:
             start, cells = index, 0
         cells += size
     yield text[start:]
+
+
+def image_rows(image: EmbeddedImage, width: int, height: int) -> Iterator[StyleAndTextTuples]:
+    alt = "".join(char if char.isprintable() else " " for char in image.alt).strip()
+    yield [("class:dim", clip_cells(alt or "Embedded image", width))]
+    if height > 1:
+        width, height = image.fit(width, height-1)
+        for row in range(height):
+            yield image.terminal_row(width, height, row)
+
+
+class SlideImage(UIControl):
+    def __init__(self, picture: Callable[[], EmbeddedImage | None]):
+        self.picture = picture
+
+    def create_content(self, width: int, height: int) -> UIContent:
+        image = self.picture()
+        rows = list(image_rows(image, width, height)) if image is not None else []
+        return UIContent(get_line=rows.__getitem__, line_count=len(rows), show_cursor=False)
 
 
 class Presentation(UIControl):
@@ -60,9 +82,9 @@ class Presentation(UIControl):
                     self.rows.extend([(body_style, part)] for part in wrapped)
                 else:
                     self.rows.extend([(body_style, part)] for part in wrap_cells(line, width))
-            if slide.image:
-                caption = f"[Image: {slide.image_alt or 'embedded image'} · Alt+P to view]"
-                self.rows.extend([("class:dim", line)] for line in wrap_cells(caption, width))
+            if (image := slide.picture) is not None:
+                self.rows.append([])
+                self.rows.extend(image_rows(image, width, image.height+1))
         self.top = max(0, min(self.top, len(self.rows)-height))
         return UIContent(get_line=self.get_line, line_count=len(self.rows),
                          cursor_position=Point(x=0, y=self.top), show_cursor=False)

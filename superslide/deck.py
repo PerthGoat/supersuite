@@ -1,15 +1,17 @@
 """Slides and their native file format."""
 import json
 from dataclasses import asdict, dataclass, field
+from functools import cached_property
 from html import escape
 from pathlib import Path
 
 from suite_files import Recovery, atomic_write
 from superwrite.model import TextStyle
-from superwrite.objects import decode_image
+from superwrite.objects import EmbeddedImage, decode_image, image_height
 
 TITLE_STYLE = TextStyle(bold=True, font="", size=32)
 BODY_STYLE = TextStyle(font="", size=18)
+IMAGE_WIDTH = 42
 
 
 @dataclass(frozen=True)
@@ -21,6 +23,18 @@ class Slide:
     notes: str = ""
     image: str = ""
     image_alt: str = ""
+    image_size: tuple[int, int] | None = None
+
+    @cached_property
+    def picture(self) -> EmbeddedImage | None:
+        if not self.image:
+            return None
+        if self.image_size is None:
+            source = decode_image(self.image)
+            width, height = IMAGE_WIDTH, image_height(IMAGE_WIDTH, source.width, source.height)
+        else:
+            width, height = self.image_size
+        return EmbeddedImage(self.image, self.image_alt, width, height)
 
 
 DeckState = tuple[list[Slide], int, bool, int]
@@ -56,7 +70,7 @@ def load_deck(path: Path) -> list[Slide]:
         return slides
     data = json.loads(text)
     if (not isinstance(data, dict) or data.get("format") != "superslide"
-            or type(data.get("version")) is not int or data["version"] not in (1, 2)):
+            or type(data.get("version")) is not int or data["version"] not in (1, 2, 3)):
         raise ValueError("This is not a supported SuperSlide deck.")
     slides = data.get("slides")
     if not isinstance(slides, list) or not slides:
@@ -85,10 +99,14 @@ def load_deck(path: Path) -> list[Slide]:
         notes, image, alt = (slide.get(key, "") for key in ("notes", "image", "image_alt"))
         if not all(isinstance(value, str) for value in (notes, image, alt)):
             raise ValueError(f"Invalid notes or image on slide {index}.")
-        if image:
-            decode_image(image)
-        result.append(Slide(title, body.replace("\r\n", "\n").replace("\r", "\n"), styles[0], styles[1],
-                            notes=notes, image=image, image_alt=alt))
+        size = slide.get("image_size")
+        if size is not None and (not image or not isinstance(size, list) or len(size) != 2):
+            raise ValueError(f"Invalid image size on slide {index}.")
+        item = Slide(title, body.replace("\r\n", "\n").replace("\r", "\n"), styles[0], styles[1],
+                     notes=notes, image=image, image_alt=alt, image_size=(size[0], size[1]) if size else None)
+        if item.picture is not None:
+            item.picture.validate()
+        result.append(item)
     return result
 
 
@@ -96,8 +114,10 @@ def deck_bytes(slides: list[Slide], recovery_source: str | None = None) -> bytes
     rich = any(slide.title_style != TITLE_STYLE or slide.body_style != BODY_STYLE
                or slide.notes or slide.image or slide.image_alt
                for slide in slides)
-    data = {"format": "superslide", "version": 2 if rich else 1,
-            "slides": [asdict(slide) if rich else {"title": slide.title, "body": slide.body} for slide in slides]}
+    version = 3 if any(slide.image_size is not None for slide in slides) else 2 if rich else 1
+    data = {"format": "superslide", "version": version,
+            "slides": [{key: value for key, value in asdict(slide).items() if key != "image_size" or value is not None}
+                       if rich else {"title": slide.title, "body": slide.body} for slide in slides]}
     if recovery_source is not None:
         data["recovery_source"] = recovery_source
     return (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
@@ -148,10 +168,11 @@ def export_deck(path: Path, slides: list[Slide]) -> Path:
             if in_list:
                 lines.append("</ul>")
             lines.append("</div>")
-            if slide.image:
-                # The native loader validates base64 and bitmap dimensions.
-                lines.append(f'<img src="data:image/png;base64,{escape(slide.image, quote=True)}" '
-                             f'alt="{escape(slide.image_alt, quote=True)}">')
+            if (image := slide.picture) is not None:
+                lines.append(image.html())
+                lines.append('<details><summary>Original image</summary>'
+                             f'<img src="data:image/png;base64,{escape(image.data, quote=True)}" '
+                             f'alt="{escape(image.alt, quote=True)}"></details>')
             sections.append("".join(lines) + "</section>")
         title = escape(slides[0].title or path.stem) if slides else escape(path.stem)
         output = (f'<!doctype html><html lang="en"><meta charset="utf-8"><title>{title}</title>'
@@ -162,7 +183,13 @@ def export_deck(path: Path, slides: list[Slide]) -> Path:
                   '@media print{section+section{break-before:page}body{margin:0}}</style>'
                   + "".join(sections) + "</html>")
     elif path.suffix.lower() == ".txt":
-        output = "\n\n---\n\n".join(f"{slide.title}\n\n{slide.body}" for slide in slides) + "\n"
+        sections = []
+        for slide in slides:
+            text = f"{slide.title}\n\n{slide.body}"
+            if (image := slide.picture) is not None:
+                text += "\n\n" + "\n".join(image.plain_lines())
+            sections.append(text)
+        output = "\n\n---\n\n".join(sections) + "\n"
     else:
         raise ValueError("Export to .html or .txt.")
     return atomic_write(path, output.encode("utf-8"))

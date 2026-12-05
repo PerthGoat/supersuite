@@ -26,13 +26,12 @@ from prompt_toolkit.widgets import TextArea
 
 from suite_files import RecoveryStore
 from superwrite.model import TextStyle
-from superwrite.objects import import_image
-from terminal_ui import (SuiteDialogs, SuiteLayout, action_text, check_spelling, clip_cells, create_terminal_output,
-                         literal_pattern, refresh_terminal_background, search_form)
+from terminal_ui import (SPECIAL_CHARACTERS, TEXT_CASES, SuiteDialogs, SuiteLayout, action_text, check_spelling,
+                         clip_cells, create_terminal_output, literal_pattern, refresh_terminal_background, search_form)
 from true_render import InlineRender, Scene, open_view
 
-from .deck import Deck, DeckState, Slide, deck_bytes, demo_deck, emphasis, export_deck, load_deck, save_deck
-from .presentation import Presentation
+from .deck import IMAGE_WIDTH, Deck, DeckState, Slide, deck_bytes, demo_deck, emphasis, export_deck, load_deck, save_deck
+from .presentation import Presentation, SlideImage
 
 
 THEME = Style.from_dict({
@@ -141,6 +140,11 @@ class SuperSlide:
             Window(char="─", height=1, style="class:rule"),
             Window(FormattedTextControl(lambda: label("Body", self.body)), height=1),
             self.body,
+            ConditionalContainer(
+                Window(SlideImage(lambda: self.slides[self.index].picture),
+                       height=Dimension(min=2, preferred=9, max=9)),
+                filter=Condition(lambda: bool(self.slides[self.index].image)),
+            ),
             Window(height=1),
         ])
         outline = HSplit([
@@ -414,26 +418,44 @@ class SuperSlide:
             self.message = "Speaker notes updated"
 
     async def add_image(self):
-        form = await self.dialogs.form("Embed image", "The image appears below the slide text.", ("Embed", "Cancel"),
-                                       (("Image file path", ""), ("Alternative text", "")), paths=True)
-        if form:
-            path, alt = form[1]
-            if not path.strip():
-                raise ValueError("Enter the path to an image.")
-            image, _ = import_image(path)
-            self.change_slide(image=image, image_alt=alt.strip() or Path(path).name)
-            self.message = "Image embedded. Use trueRender to preview it."
+        image = await self.dialogs.image(self.slides[self.index].picture, IMAGE_WIDTH)
+        if image is not None:
+            self.change_slide(image=image.data, image_alt=image.alt, image_size=(image.width, image.height))
+            self.message = "Image embedded as color ASCII"
 
     async def remove_image(self):
-        self.change_slide(image="", image_alt="")
+        if not self.slides[self.index].image:
+            self.message = "This slide has no image"
+            return
+        self.change_slide(image="", image_alt="", image_size=None)
         self.message = "Image removed"
 
-    async def insert_date(self):
-        field = self.title if self.app.layout.has_focus(self.title) else self.body
-        buffer = field.buffer
+    def active_buffer(self):
+        return (self.title if self.app.layout.has_focus(self.title) else self.body).buffer
+
+    def insert_text(self, value: str):
+        buffer = self.active_buffer()
         start, end = buffer.document.selection_range()
-        value = date.today().isoformat()
         buffer.set_document(Document(buffer.text[:start] + value + buffer.text[end:], start + len(value)))
+
+    async def insert_date(self):
+        self.insert_text(date.today().isoformat())
+
+    async def symbol(self):
+        char = await self.dialogs.choose("Insert special character", SPECIAL_CHARACTERS)
+        if char is not None:
+            self.insert_text(char)
+
+    async def change_case(self):
+        buffer = self.active_buffer()
+        start, end = buffer.document.selection_range() if buffer.selection_state else (0, len(buffer.text))
+        choice = await self.dialogs.choose("Change case of selected text or active field", TEXT_CASES)
+        if choice is not None:
+            value = getattr(buffer.text[start:end], choice)()
+            buffer.set_document(Document(buffer.text[:start] + value + buffer.text[end:], start + len(value)))
+
+    async def strikeout(self):
+        self.toggle_style("strike")
 
     async def spelling(self):
         fields = [((index, name), f"Slide {index+1} · {name.title()}", text)
@@ -726,8 +748,10 @@ class SuperSlide:
             (self.export, "Export a copy / print"), (self.recover, "Recover autosave"),
             (self.find, "Find   Ctrl+F"), (self.replace_text, "Replace   F8"), (self.go_to, "Go to slide   Ctrl+G"),
             (self.font, "Font for active title or body"), (self.speaker_notes, "Speaker notes"),
-            (self.add_image, "Embed or replace image"), (self.remove_image, "Remove slide image"),
-            (self.spelling, "Check spelling"), (self.insert_date, "Insert today's date"),
+            (self.add_image, "Embed or edit image as color ASCII"), (self.remove_image, "Remove slide image"),
+            (self.change_case, "Change case"), (self.strikeout, "Toggle strikethrough"),
+            (self.symbol, "Insert special character"), (self.spelling, "Check spelling"),
+            (self.insert_date, "Insert today's date"),
             (self.help, "Help   F1"),
         ]
         command = await self.dialogs.choose("SuperSlide commands", commands)
@@ -747,14 +771,15 @@ class SuperSlide:
                        "Ctrl+B/U, Alt+I   Bold, underline, italic for active field\n"
                        "Ctrl+F / F3 / F8  Find / next / replace\n"
                        "Ctrl+G            Go to slide\n"
-                       "F10               Commands including tabs, export and recovery\n"
+                       "F10               Commands including images, export and recovery\n"
                        "F5                Present from selected slide\n"
                        "Alt+P             Toggle live trueRender\n"
                        "Alt+M             Switch trueRender between split and full pane\n"
                        "Ctrl+P            Open read-only preview\n"
                        "Ctrl+Q            Quit SuperSlide\n\n"
                        "In presentation, ←/→ or PgUp/PgDn change slides.\n"
-                       "Up/Down scroll long slides. Esc returns to editing.",
+                       "Up/Down scroll long slides. Esc returns to editing.\n\n"
+                       "Embedded images appear as color ASCII below the slide text.",
                        ("Close",))
 
     def bindings(self) -> KeyBindings:

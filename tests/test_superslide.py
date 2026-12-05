@@ -11,6 +11,7 @@ from PIL import Image
 
 from superslide.app import SuperSlide
 from superslide.deck import Slide, export_deck, load_deck, save_deck
+from superslide.presentation import Presentation
 from supersuite.launcher import APPS
 from superwrite.model import TextStyle
 from superwrite.objects import import_image
@@ -67,6 +68,26 @@ class DeckTests(unittest.TestCase):
                          "data:image/png;base64,", "A &quot;red&quot; mockup"):
                 self.assertIn(text, html)
             self.assertNotIn("Private notes", html)
+            self.assertIn('<pre role="img"', html)
+            self.assertIn("color:#ff0000", html)
+            stage = Presentation()
+            stage.show(load_deck(path)[0])  # An earlier .sslide with an image and no explicit size.
+            view = stage.create_content(22, 6)
+            self.assertGreater(view.line_count, 6)
+            self.assertIn("#ff0000", view.get_line(5)[0][0])
+
+    def test_explicit_ascii_image_size_round_trips_and_exports_to_text(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            bitmap = folder / "sample.png"
+            Image.new("RGB", (12, 12), "white").save(bitmap)
+            image, _ = import_image(bitmap)
+            slide = Slide("Title", "Body", image=image, image_size=(8, 3))
+            path = save_deck(folder / "sized.sslide", [slide])
+            bitmap.unlink()
+            self.assertEqual(load_deck(path), [slide])
+            text = export_deck(folder / "sized.txt", [slide]).read_text(encoding="utf-8")
+            self.assertEqual(text, "Title\n\nBody\n\n" + "@@@@@@@@\n"*3)
 
 
 class SlideOutput(DummyOutput):

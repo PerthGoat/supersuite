@@ -5,14 +5,17 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from PIL import Image
 from prompt_toolkit.data_structures import Size
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
 from supersheet.app import SuperSheet
 from supersheet.formulas import CellError, cell_name, parse_address
+from supersheet.grid import Grid
 from supersheet.sheet import Cell, CellProperties, Sheet, load_sheet
 from supersuite.launcher import APPS
+from superwrite.objects import DocumentObject, EmbeddedImage, import_image, object_cells
 
 
 class SheetTests(unittest.TestCase):
@@ -101,6 +104,47 @@ class SheetTests(unittest.TestCase):
             self.assertIn("&lt;a&gt;", html)
             self.assertNotIn(cell.properties.note, html)
             self.assertTrue(sheet.dirty)
+
+    def test_embedded_image_survives_history_native_save_and_grid_view(self):
+        address = (1, 0)
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            source = folder / "picture.png"
+            Image.new("RGB", (24, 12), "red").save(source)
+            data, _ = import_image(source)
+            picture = EmbeddedImage(data, 'Red "picture"', 8, 3)
+            sheet = Sheet({address: "=2+2", (2, 0): "After image"})
+            sheet.edit_data({address: Cell("=2+2", image=picture)}, address)
+            self.assertEqual(sheet.value(address), 4)
+            sheet.undo()
+            self.assertFalse(sheet.dirty)
+            sheet.redo()
+            native = sheet.save(folder / "image.ssheet")
+            source.unlink()
+            loaded = load_sheet(native)
+            self.assertEqual(loaded.cell(address).image, picture)
+            self.assertEqual(loaded.with_draft(address, "8").cell(address).image, picture)
+            grid = Grid(lambda: loaded, lambda *_: None, lambda *_: None)
+            grid.cursor = address
+            view = grid.create_content(70, 8)
+            expected = object_cells(DocumentObject(kind="image", image=data, width=8, height=3, border="none"))
+            self.assertEqual([fragment[1] for fragment in view.get_line(3)[2:10]], [char for char, _ in expected[0]])
+            self.assertIn("After image", "".join(fragment[1] for fragment in view.get_line(6)))
+            html = loaded.export(folder / "image.html").read_text(encoding="utf-8")
+            self.assertIn('aria-label="Red &quot;picture&quot;"', html)
+            self.assertIn("color:#ff0000", html)
+            exported = loaded.export(folder / "image.csv")
+            with exported.open(encoding="utf-8", newline="") as stream:
+                self.assertEqual(list(csv.reader(stream)), [[""], ["4.0"], ["After image"]])
+
+    def test_rejects_invalid_embedded_image(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "invalid.ssheet"
+            path.write_text(json.dumps({"format": "supersheet", "version": 3, "cells": {}, "images": {
+                "A1": {"data": "invalid", "alt": "", "width": 8, "height": 3},
+            }}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Invalid cell image at 'A1'"):
+                load_sheet(path)
 
 
 class SheetOutput(DummyOutput):

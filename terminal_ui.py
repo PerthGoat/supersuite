@@ -6,7 +6,7 @@ import re
 import sys
 from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import TypeVar, cast
+from typing import TYPE_CHECKING, TypeVar, cast
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.completion import PathCompleter
@@ -23,7 +23,16 @@ from prompt_toolkit.widgets import Button, Dialog, Label, RadioList, TextArea
 
 from suite_files import atomic_write
 
+if TYPE_CHECKING:
+    from superwrite.objects import EmbeddedImage
+
 T = TypeVar("T")
+TEXT_CASES = [(name, name.title()) for name in ("upper", "lower", "title", "swapcase")]
+SPECIAL_CHARACTERS = [(char, f"{char}   {name}") for char, name in (
+    ("—", "Em dash"), ("–", "En dash"), ("…", "Ellipsis"), ("©", "Copyright"), ("®", "Registered"),
+    ("™", "Trademark"), ("°", "Degree"), ("±", "Plus/minus"), ("½", "One half"), ("€", "Euro"),
+    ("£", "Pound"), ("\u00a0", "Nonbreaking space"),
+)]
 
 
 class SuiteDialogs:
@@ -124,6 +133,36 @@ class SuiteDialogs:
         dialog = Dialog(title=title, body=HSplit([radio], key_bindings=keys), width=Dimension(preferred=68),
                         buttons=[Button("Choose", handler=select), Button("Cancel", handler=cancel)])
         return await self.show(dialog, result, radio)
+
+    async def image(self, current: EmbeddedImage | None, default_width: int) -> EmbeddedImage | None:
+        from superwrite.objects import EmbeddedImage, decode_image, image_height, import_image
+
+        path_label = "New image file path (blank keeps current image)" if current else "Image file path"
+        result = await self.form("Image as color ASCII", "", ("Apply", "Cancel"), (
+            (path_label, ""), ("Alternative text", current.alt if current else ""),
+            ("Width (4–200 columns)", str(current.width if current else default_width)),
+            ("Height (3–100 rows, blank fits aspect ratio)", str(current.height) if current else ""),
+        ), paths=True)
+        if result is None:
+            return None
+        filename, alt, columns, rows = (value.strip() for value in result[1])
+        if filename:
+            data, (source_width, source_height) = import_image(filename)
+            alt = alt or Path(filename).name
+        elif current is not None:
+            data = current.data
+            source_width, source_height = decode_image(data).size
+        else:
+            raise ValueError("Enter the path to an image.")
+        try:
+            width, height = int(columns), int(rows) if rows else None
+        except ValueError as exc:
+            raise ValueError("Enter whole numbers for the image size.") from exc
+        if height is None:
+            height = image_height(width, source_width, source_height)
+        image = EmbeddedImage(data, alt, width, height)
+        image.validate()
+        return image
 
 def literal_pattern(query: str, case: bool, whole: bool) -> re.Pattern[str]:
     pattern = re.escape(query)
