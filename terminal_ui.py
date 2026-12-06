@@ -1,4 +1,4 @@
-"""Terminal output adjustments shared by full-screen apps."""
+"""Menus, dialogs and terminal controls shared by the suite's editors."""
 from __future__ import annotations
 
 import asyncio
@@ -9,17 +9,23 @@ from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar, cast
 
 from prompt_toolkit.application import Application
+from prompt_toolkit.application.current import get_app
+from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.completion import PathCompleter
 from prompt_toolkit.data_structures import Size
-from prompt_toolkit.filters import Condition
+from prompt_toolkit.document import Document
+from prompt_toolkit.filters import Condition, Filter
 from prompt_toolkit.formatted_text import StyleAndTextTuples
 from prompt_toolkit.key_binding import KeyBindings
-from prompt_toolkit.layout import Dimension, Float, FloatContainer, HSplit, Layout, Window
+from prompt_toolkit.layout import AnyContainer, Dimension, Float, FloatContainer, HSplit, Layout, Window
+from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.layout.menus import CompletionsMenu
 from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
 from prompt_toolkit.output import Output, create_output
+from prompt_toolkit.selection import SelectionState
+from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
-from prompt_toolkit.widgets import Button, Dialog, Label, RadioList, TextArea
+from prompt_toolkit.widgets import Button, Dialog, Label, MenuContainer, MenuItem, RadioList, TextArea
 
 from suite_files import atomic_write
 
@@ -33,6 +39,133 @@ SPECIAL_CHARACTERS = [(char, f"{char}   {name}") for char, name in (
     ("™", "Trademark"), ("°", "Degree"), ("±", "Plus/minus"), ("½", "One half"), ("€", "Euro"),
     ("£", "Pound"), ("\u00a0", "Nonbreaking space"),
 )]
+
+MENU_KEYS = {
+    "File": "f", "Edit": "e", "Search": "s", "Insert": "r", "Format": "o",
+    "View": "v", "Tools": "t", "Window": "w", "Help": "h",
+}
+MENU_HELP = "F10 opens menus. Use arrows and Enter to choose, or Esc to close.\n"
+MENU_ACCELERATORS = "Alt+F/E/S/R/O/V/T/W/H opens a menu directly.\n"
+FILE_SHORTCUTS = {"new": "c-n", "open": "c-o", "save": "c-s", "save_as": "f4", "close": "f7", "quit": "c-q"}
+
+EDITOR_CHROME = {
+    "": "bg:#102236 #dce5ec", "workspace": "bg:#102236 #dce5ec",
+    "title": "bg:#071521 #f2bc70 bold", "changed": "#f2bc70 bold",
+    "menu-bar": "bg:#253e53 #d8e4ec", "menu-bar.selected-item": "bg:#f2bc70 #102236 bold",
+    "menu": "bg:#253e53 #e4edf3", "menu.border": "#7894a7",
+    "menu.selected-item": "bg:#f2bc70 #102236", "tabs": "bg:#172e42 #89a6bc",
+    "tab-active": "bg:#345267 #ffffff bold", "toolbar": "bg:#172e42 #b6c9d8",
+    "status": "bg:#253e53 #d7e5ee", "message": "bg:#071521 #f2bc70", "hint": "bg:#071521 #9bb4c7",
+    "scrollbar.background": "bg:#172e42", "scrollbar.button": "bg:#527187",
+    "selected-text": "bg:#46758d #ffffff", "dialog": "bg:#253e53 #edf3f7",
+    "dialog frame.label": "bg:#253e53 #f2bc70 bold", "dialog.body": "bg:#253e53 #edf3f7",
+    "dialog text-area": "bg:#102236 #ffffff", "button": "bg:#3c5b71 #ffffff",
+    "button.focused": "bg:#f2bc70 #102236 bold", "radio.selected": "#f2bc70",
+}
+
+
+def editor_theme(surface: dict[str, str]) -> Style:
+    return Style.from_dict({**EDITOR_CHROME, **surface})
+
+
+def title_line(text: Callable[[], StyleAndTextTuples] | str) -> Window:
+    return Window(FormattedTextControl(text), height=1, style="class:title", wrap_lines=False)
+
+
+def editor_title(app: str, name: str, dirty: bool = False) -> StyleAndTextTuples:
+    title: StyleAndTextTuples = [("", f"  {app}   /   {name}")]
+    if dirty:
+        title.append(("class:changed", "   • Unsaved"))
+    return title
+
+
+def editor_tabs(entries: Iterable[tuple[str, bool]], active: int,
+                switch: Callable[[int], None]) -> StyleAndTextTuples:
+    tabs: StyleAndTextTuples = []
+    for index, (name, dirty) in enumerate(entries):
+        tabs.extend(action_text(f"  {index+1} {name}{' •' if dirty else ''}  ",
+                                lambda i=index: switch(i), "class:tab-active" if index == active else "class:tabs"))
+    return tabs
+
+
+def menu_item(label: str, action: Callable[[], None], shortcut: str = "") -> MenuItem:
+    keys = shortcut.split()
+    if keys:
+        *modifiers, key = keys[-1].split("-")
+        names = {"up": "↑", "down": "↓", "insert": "Ins", "delete": "Del"}
+        prefixes = {"c": "Ctrl", "s": "Shift", "alt": "Alt"}
+        if keys[0] == "escape":
+            modifiers.insert(0, "alt")
+        label_key = "+".join([*(prefixes[modifier] for modifier in modifiers), names.get(key, key.upper())])
+        label += " " * max(2, 30-get_cwidth(label)) + label_key
+    return MenuItem(label, handler=action, shortcut=keys or None)
+
+
+def bind_file_shortcuts(keys: KeyBindings, available: Filter, **actions: Callable[[], object]):
+    for name, action in actions.items():
+        def invoke(event, operation=action):
+            operation()
+        keys.add(FILE_SHORTCUTS[name], filter=available)(invoke)
+
+
+def select_buffer_text(buffer: Buffer):
+    if buffer.text:
+        buffer.cursor_position = len(buffer.text)
+        selection = SelectionState(original_cursor_position=0)
+        selection.enter_shift_mode()
+        buffer.selection_state = selection
+
+
+def copy_buffer_text(app: Application, buffer: Buffer, *, cut: bool = False):
+    if buffer.selection_state:
+        app.clipboard.set_data(buffer.cut_selection() if cut else buffer.copy_selection())
+
+
+def replace_buffer_selection(buffer: Buffer, text: str):
+    start, end = buffer.document.selection_range()
+    buffer.set_document(Document(buffer.text[:start] + text + buffer.text[end:], start + len(text)))
+
+
+class SuiteMenu(MenuContainer):
+    """The editor menu bar, with common keyboard and pointer behavior."""
+
+    def __init__(self, body: AnyContainer, groups: dict[str, list[MenuItem]], can_open: Filter):
+        self.can_open = can_open
+        super().__init__(body=body, menu_items=[MenuItem(name, children=groups[name]) for name in MENU_KEYS if name in groups])
+
+    def _get_menu_fragments(self) -> StyleAndTextTuples:
+        fragments = super()._get_menu_fragments()
+        if not self.can_open() and not get_app().layout.has_focus(self.window):
+            # Keep the bar visible when a dialog owns focus, with its mouse handlers inactive.
+            return [(fragment[0], fragment[1]) for fragment in fragments]
+        return fragments
+
+    def add_bindings(self, keys: KeyBindings):
+        focused = Condition(lambda: get_app().layout.has_focus(self.window))
+
+        @keys.add("f10", filter=self.can_open | focused)
+        def toggle(event):
+            if focused():
+                event.app.layout.focus_last()
+            else:
+                self.selected_menu = [0, 0]
+                event.app.layout.focus(self.window)
+
+        @keys.add("escape", filter=focused)
+        def close(event):
+            event.app.layout.focus_last()
+
+        for index, group in enumerate(self.menu_items):
+            def open_group(event, i=index):
+                self.selected_menu = [i, 0]
+                if not focused():
+                    event.app.layout.focus(self.window)
+            keys.add("escape", MENU_KEYS[group.text], filter=self.can_open | focused)(open_group)
+
+        for direction, step in (("left", -1), ("right", 1)):
+            def move(event, delta=step):
+                self.selected_menu = [(self.selected_menu[0]+delta) % len(self.menu_items), 0]
+            keys.add(direction, filter=focused, eager=True)(move)
 
 
 class SuiteDialogs:

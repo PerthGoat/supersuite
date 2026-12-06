@@ -254,10 +254,9 @@ class TrueRenderInteractionTests(unittest.IsolatedAsyncioTestCase):
                         await wait(lambda: app.renderer.last_rendered_screen is not None)
                         focused = app.layout.current_control
                         if name == "SuperSlide":
-                            # Open by clicking the editor toolbar, then keep using the keyboard.
-                            toolbar = next(line for line in rendered().splitlines() if "Present  F5" in line)
-                            x = toolbar.index("trueRender")+2
-                            pipe.send_text(f"\x1b[<0;{x};2M\x1b[<0;{x};2m")
+                            click_label("View")
+                            await wait(lambda: "Toggle trueRender" in rendered())
+                            click_label("Toggle trueRender")
                         else:
                             pipe.send_text("\x1bp")
                         await wait(lambda: "trueRender Fit" in rendered() and bool(editor.raster.viewport.rows))

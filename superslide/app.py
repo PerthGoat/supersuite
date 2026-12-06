@@ -21,23 +21,22 @@ from prompt_toolkit.layout.processors import TabsProcessor
 from prompt_toolkit.lexers import DynamicLexer, SimpleLexer
 from prompt_toolkit.output import Output
 from prompt_toolkit.selection import SelectionState
-from prompt_toolkit.styles import Style
 from prompt_toolkit.widgets import TextArea
 
 from suite_files import RecoveryStore
 from superwrite.model import TextStyle
-from terminal_ui import (SPECIAL_CHARACTERS, TEXT_CASES, SuiteDialogs, SuiteLayout, action_text, check_spelling,
-                         clip_cells, create_terminal_output, literal_pattern, refresh_terminal_background, search_form)
+from terminal_ui import (FILE_SHORTCUTS, MENU_ACCELERATORS, MENU_HELP, SPECIAL_CHARACTERS, TEXT_CASES, SuiteDialogs,
+                         SuiteLayout, SuiteMenu, action_text, bind_file_shortcuts, check_spelling, clip_cells,
+                         copy_buffer_text, create_terminal_output, editor_tabs, editor_theme, editor_title,
+                         literal_pattern, menu_item, refresh_terminal_background, replace_buffer_selection,
+                         search_form, select_buffer_text, title_line)
 from true_render import InlineRender, Scene, open_view
 
 from .deck import IMAGE_WIDTH, Deck, DeckState, Slide, deck_bytes, demo_deck, emphasis, export_deck, load_deck, save_deck
 from .presentation import Presentation, SlideImage
 
 
-THEME = Style.from_dict({
-    "workspace": "bg:#141827 #e2e6f5",
-    "brand": "bg:#211c39 #ddccff bold",
-    "toolbar": "bg:#262b40 #dfe4fc",
+THEME = editor_theme({
     "sidebar": "bg:#1d2235 #d6ddef",
     "section": "#adb9df bold",
     "slide-selected": "bg:#d2c4ff #201834 bold",
@@ -46,21 +45,10 @@ THEME = Style.from_dict({
     "field-focused": "#a9eadb bold",
     "field-label": "#bcc5e6",
     "rule": "#596687",
-    "status": "bg:#1d2235 #cbd4ed",
-    "changed": "#a9eadb bold",
     "stage-bar": "bg:#211c39 #ddccff",
     "stage-title": "#ddccff bold",
     "stage-bullet": "#a9eadb bold",
     "dim": "#a9b4d3",
-    "scrollbar.background": "bg:#252c43",
-    "scrollbar.button": "bg:#65739b",
-    "selected-text": "bg:#565179 #ffffff",
-    "dialog": "bg:#2c3550 #e5eaff",
-    "dialog frame.label": "#ddccff bold",
-    "dialog.body": "bg:#2c3550 #e5eaff",
-    "dialog text-area": "bg:#1d2235 #e5eaff",
-    "button": "bg:#434e71 #e5eaff",
-    "button.focused": "bg:#d2c4ff #201834 bold",
 })
 
 Action = Callable[[], None]
@@ -93,7 +81,9 @@ class SuperSlide:
             field.buffer.on_text_changed += self.update_slide
         self.load_fields()
 
-        editor = ConditionalContainer(self.editor(), filter=Condition(lambda: not self.presenting))
+        self.menus = SuiteMenu(self.editor(), self.menu_items(), Condition(self.editor_focused))
+        editor = ConditionalContainer(HSplit([title_line(self.header), self.menus]),
+                                      filter=Condition(lambda: not self.presenting))
         stage = ConditionalContainer(self.stage(), filter=Condition(lambda: self.presenting))
         self.root = FloatContainer(HSplit([editor, stage], style="class:workspace"), floats=[])
         self.app: Application[None] = Application(
@@ -161,8 +151,8 @@ class SuperSlide:
             Window(height=1),
         ])
         return HSplit([
-            Window(FormattedTextControl(self.header), height=1, style="class:brand"),
-            Window(FormattedTextControl(self.toolbar), height=1, style="class:toolbar"),
+            ConditionalContainer(Window(FormattedTextControl(self.tab_bar), height=1, style="class:tabs"),
+                                 filter=Condition(lambda: len(self.decks) > 1)),
             self.raster.attach(VSplit([outline, Window(width=3), workspace, Window(width=3)]),
                                lambda: self.app.output.get_size().columns, breakpoint=104),
             Window(FormattedTextControl(self.footer), height=1, style="class:status"),
@@ -171,7 +161,7 @@ class SuperSlide:
     def stage(self):
         screen = HSplit([Window(height=2), self.preview, Window(height=2)])
         return HSplit([
-            Window(FormattedTextControl("  SuperSlide  /  Presentation"), height=1, style="class:brand"),
+            title_line("  SuperSlide   /   Presentation"),
             Window(height=2),
             VSplit([Window(width=3), VSplit([Window(width=3), screen, Window(width=3)],
                                            width=Dimension(max=94, preferred=94), style="class:card"),
@@ -182,20 +172,15 @@ class SuperSlide:
 
     def header(self) -> StyleAndTextTuples:
         title = self.path.name if self.path else "Untitled deck"
-        fragments: StyleAndTextTuples = [("", f"  SuperSlide   /   {clip_cells(title, 45)}")]
-        if self.dirty:
-            fragments.append(("class:changed", "   • Unsaved"))
-        if len(self.decks) > 1:
-            fragments.extend(action_text(f"   Deck {self.active+1}/{len(self.decks)}", lambda: self.start(self.pick_deck)))
-        return fragments
+        return editor_title("SuperSlide", clip_cells(title, 45), self.dirty)
 
-    def toolbar(self) -> StyleAndTextTuples:
-        return (action_text("  Commands F10 ", lambda: self.start(self.commands))
-                + action_text(" New deck F2 ", lambda: self.start(self.new_deck))
-                + action_text(" Open Ctrl+O ", lambda: self.start(self.open_deck))
-                + action_text(" Save Ctrl+S ", lambda: self.start(self.save))
-                + action_text(" Present  F5 ", self.present)
-                + action_text(" trueRender Alt+P ", self.true_render))
+    def editor_focused(self) -> bool:
+        return not self.busy and not self.presenting and (
+            self.app.layout.has_focus(self.title) or self.app.layout.has_focus(self.body))
+
+    def tab_bar(self) -> StyleAndTextTuples:
+        entries = ((clip_cells(deck.path.name, 28) if deck.path else "Untitled", deck.dirty) for deck in self.decks)
+        return editor_tabs(entries, self.active, lambda index: self.switch_deck(index) if self.editor_focused() else None)
 
     def slide_rows(self) -> StyleAndTextTuples:
         fragments: StyleAndTextTuples = []
@@ -213,10 +198,10 @@ class SuperSlide:
 
     def slide_actions(self) -> StyleAndTextTuples:
         return (
-            action_text("  + Add   Ctrl+N", self.add_slide)
+            action_text("  + Add   Alt+N", self.add_slide)
             + [("", "\n")]
             + action_text("  Duplicate F6", lambda: self.add_slide(duplicate=True))
-            + action_text("  Del F7", lambda: self.start(self.delete_slide))
+            + action_text("  Del Alt+D", lambda: self.start(self.delete_slide))
             + [("", "\n")]
             + action_text("  Move ↑", lambda: self.move_slide(-1))
             + action_text("  ↓", lambda: self.move_slide(1))
@@ -225,7 +210,7 @@ class SuperSlide:
     def footer(self) -> str:
         if self.message:
             return "  " + self.message
-        return "  Tab Title/Body   Ctrl+↑/↓ Select slide   Ctrl+Q Quit"
+        return "  Tab Title/Body   Ctrl+↑/↓ Select slide   F5 Present   F10 Menus"
 
     def stage_controls(self) -> StyleAndTextTuples:
         return (action_text("  ← Previous  ", lambda: self.select_slide(self.index-1),
@@ -434,9 +419,11 @@ class SuperSlide:
         return (self.title if self.app.layout.has_focus(self.title) else self.body).buffer
 
     def insert_text(self, value: str):
-        buffer = self.active_buffer()
-        start, end = buffer.document.selection_range()
-        buffer.set_document(Document(buffer.text[:start] + value + buffer.text[end:], start + len(value)))
+        replace_buffer_selection(self.active_buffer(), value)
+
+    def paste_text(self):
+        if text := self.app.clipboard.get_data().text:
+            self.insert_text(text)
 
     async def insert_date(self):
         self.insert_text(date.today().isoformat())
@@ -453,9 +440,6 @@ class SuperSlide:
         if choice is not None:
             value = getattr(buffer.text[start:end], choice)()
             buffer.set_document(Document(buffer.text[:start] + value + buffer.text[end:], start + len(value)))
-
-    async def strikeout(self):
-        self.toggle_style("strike")
 
     async def spelling(self):
         fields = [((index, name), f"Slide {index+1} · {name.title()}", text)
@@ -644,7 +628,7 @@ class SuperSlide:
         def ready():
             self.app.create_background_task(self.recovery.run(self.autosave_once, self.report))
             if self.recovery.entries(set()):
-                self.report("Recovery snapshots available in Commands (F10).")
+                self.report("Recovery snapshots available in File > Recover autosave.")
             if present:
                 self.present()
 
@@ -740,43 +724,68 @@ class SuperSlide:
         self.add_deck(Deck([Slide()]))
         self.message = "New deck"
 
-    async def commands(self):
-        commands = [
-            (self.new_tab, "New deck in a tab"), (self.template, "New from template"),
-            (lambda: self.open_deck(new_tab=True), "Open deck in a tab"), (self.pick_deck, "Switch deck"),
-            (self.close_deck, "Close deck"), (lambda: self.save(save_as=True), "Save as   F4"),
-            (self.export, "Export a copy / print"), (self.recover, "Recover autosave"),
-            (self.find, "Find   Ctrl+F"), (self.replace_text, "Replace   F8"), (self.go_to, "Go to slide   Ctrl+G"),
-            (self.font, "Font for active title or body"), (self.speaker_notes, "Speaker notes"),
-            (self.add_image, "Embed or edit image as color ASCII"), (self.remove_image, "Remove slide image"),
-            (self.change_case, "Change case"), (self.strikeout, "Toggle strikethrough"),
-            (self.symbol, "Insert special character"), (self.spelling, "Check spelling"),
-            (self.insert_date, "Insert today's date"),
-            (self.help, "Help   F1"),
-        ]
-        command = await self.dialogs.choose("SuperSlide commands", commands)
-        if command:
-            await command()
+    def menu_items(self):
+        def dialog(label: str, action: Callable[[], Awaitable[object]], shortcut: str = ""):
+            return menu_item(label, lambda: self.start(action), shortcut)
+
+        return {
+            "File": [dialog("New", self.new_deck, FILE_SHORTCUTS["new"]),
+                     dialog("New from template…", self.template), dialog("Open…", self.open_deck, FILE_SHORTCUTS["open"]),
+                     dialog("Save", self.save, FILE_SHORTCUTS["save"]),
+                     dialog("Save as…", lambda: self.save(save_as=True), FILE_SHORTCUTS["save_as"]),
+                     dialog("Export…", self.export), menu_item("Print preview", self.preview_deck, "c-p"),
+                     dialog("Recover autosave…", self.recover),
+                     dialog("Close", self.close_deck, FILE_SHORTCUTS["close"]),
+                     dialog("Exit", self.quit, FILE_SHORTCUTS["quit"])],
+            "Edit": [menu_item("Undo", lambda: self.history(False), "c-z"),
+                     menu_item("Redo", lambda: self.history(True), "c-y"),
+                     menu_item("Cut", lambda: copy_buffer_text(self.app, self.active_buffer(), cut=True), "c-x"),
+                     menu_item("Copy", lambda: copy_buffer_text(self.app, self.active_buffer()), "c-c"),
+                     menu_item("Paste", self.paste_text, "c-v"),
+                     menu_item("Select all", lambda: select_buffer_text(self.active_buffer()), "c-a"),
+                     dialog("Change case…", self.change_case), dialog("Delete slide…", self.delete_slide, "escape d"),
+                     menu_item("Move slide earlier", lambda: self.move_slide(-1), "escape up"),
+                     menu_item("Move slide later", lambda: self.move_slide(1), "escape down")],
+            "Search": [dialog("Find…", self.find, "c-f"), menu_item("Find next", self.find_next, "f3"),
+                       dialog("Replace…", self.replace_text, "f8"), dialog("Go to slide…", self.go_to, "c-g")],
+            "Insert": [menu_item("New slide", self.add_slide, "escape n"),
+                       menu_item("Duplicate slide", lambda: self.add_slide(duplicate=True), "f6"),
+                       dialog("Today's date", self.insert_date), dialog("Image as color ASCII…", self.add_image),
+                       dialog("Remove slide image", self.remove_image), dialog("Special character…", self.symbol),
+                       dialog("Speaker notes…", self.speaker_notes)],
+            "Format": [menu_item("Bold", lambda: self.toggle_style("bold"), "c-b"),
+                       menu_item("Italic", lambda: self.toggle_style("italic"), "escape i"),
+                       menu_item("Underline", lambda: self.toggle_style("underline"), "c-u"),
+                       menu_item("Strikethrough", lambda: self.toggle_style("strike")), dialog("Font…", self.font)],
+            "View": [menu_item("Present", self.present, "f5"), menu_item("Print preview", self.preview_deck, "c-p"),
+                     menu_item("Toggle trueRender", self.true_render, "escape p"),
+                     menu_item("Switch trueRender pane", lambda: self.raster.switch_pane(self.app), "escape m")],
+            "Tools": [dialog("Check spelling", self.spelling)],
+            "Window": [dialog("New deck in a tab", self.new_tab),
+                       dialog("Open deck in a tab…", lambda: self.open_deck(new_tab=True)),
+                       dialog("Switch deck…", self.pick_deck)],
+            "Help": [dialog("Guide", self.help, "f1")],
+        }
 
     async def help(self):
         await self.ask("SuperSlide shortcuts",
                        "Tab / Shift+Tab   Move between title and body\n"
                        "Ctrl+↑/↓          Select a slide\n"
-                       "Ctrl+N / F6 / F7   Add / duplicate / delete slide\n"
+                       "Alt+N / F6 / Alt+D Add / duplicate / delete slide\n"
                        "Alt+↑/↓           Move slide earlier / later\n"
-                       "F2 / Ctrl+O       New deck / open deck\n"
+                       "Ctrl+N / Ctrl+O   New deck / open deck\n"
                        "Ctrl+S / F4       Save / save as\n"
                        "Ctrl+Z / Ctrl+Y   Undo / redo deck edits\n"
                        "Ctrl+C/X/V        Copy / cut / paste text\n"
                        "Ctrl+B/U, Alt+I   Bold, underline, italic for active field\n"
                        "Ctrl+F / F3 / F8  Find / next / replace\n"
                        "Ctrl+G            Go to slide\n"
-                       "F10               Commands including images, export and recovery\n"
                        "F5                Present from selected slide\n"
                        "Alt+P             Toggle live trueRender\n"
                        "Alt+M             Switch trueRender between split and full pane\n"
                        "Ctrl+P            Open read-only preview\n"
-                       "Ctrl+Q            Quit SuperSlide\n\n"
+                       "Ctrl+Q / F7       Quit / close deck\n\n"
+                       + MENU_HELP + MENU_ACCELERATORS + "\n"
                        "In presentation, ←/→ or PgUp/PgDn change slides.\n"
                        "Up/Down scroll long slides. Esc returns to editing.\n\n"
                        "Embedded images appear as color ASCII below the slide text.",
@@ -784,11 +793,11 @@ class SuperSlide:
 
     def bindings(self) -> KeyBindings:
         keys = KeyBindings()
-        editing = Condition(lambda: not self.busy and not self.presenting
-                            and (self.app.layout.has_focus(self.title) or self.app.layout.has_focus(self.body)))
+        editing = Condition(self.editor_focused)
         presenting = Condition(lambda: self.presenting and self.app.layout.has_focus(self.preview))
         modal = Condition(lambda: self.dialogs.cancel is not None)
         title_focused = Condition(lambda: self.app.layout.has_focus(self.title))
+        self.menus.add_bindings(keys)
         keys.add("escape", "p", filter=editing | presenting)(lambda event: self.true_render())
         self.raster.add_bindings(keys, editing)
 
@@ -797,17 +806,26 @@ class SuperSlide:
             def invoke(event):
                 action()
 
-        for key, operation in (("f1", self.help), ("f2", self.new_deck), ("c-o", self.open_deck),
-                               ("c-s", self.save), ("f4", lambda: self.save(save_as=True)),
-                               ("f7", self.delete_slide), ("c-q", self.quit), ("c-f", self.find),
-                               ("f8", self.replace_text), ("c-g", self.go_to), ("f10", self.commands)):
+        bind_file_shortcuts(keys, editing, new=lambda: self.start(self.new_deck), open=lambda: self.start(self.open_deck),
+                            save=lambda: self.start(self.save), save_as=lambda: self.start(lambda: self.save(save_as=True)),
+                            close=lambda: self.start(self.close_deck), quit=lambda: self.start(self.quit))
+        for key, operation in (("f1", self.help), ("f2", self.new_deck), ("c-f", self.find),
+                               ("f8", self.replace_text), ("c-g", self.go_to)):
             bind(key, lambda fn=operation: self.start(fn))
-        for key, action in (("c-n", self.add_slide), ("f6", lambda: self.add_slide(duplicate=True)),
+        for key, action in (("f6", lambda: self.add_slide(duplicate=True)),
                             ("f5", self.present), ("c-p", self.preview_deck), ("c-up", lambda: self.select_slide(self.index-1)),
                             ("c-down", lambda: self.select_slide(self.index+1)), ("f3", self.find_next),
                             ("c-b", lambda: self.toggle_style("bold")), ("c-u", lambda: self.toggle_style("underline")),
                             ("c-z", lambda: self.history(False)), ("c-y", lambda: self.history(True))):
             bind(key, action)
+
+        @keys.add("escape", "n", filter=editing)
+        def add_slide(event):
+            self.add_slide()
+
+        @keys.add("escape", "d", filter=editing)
+        def delete_slide(event):
+            self.start(self.delete_slide)
 
         @keys.add("escape", "i", filter=editing)
         def italic(event):
@@ -834,30 +852,19 @@ class SuperSlide:
 
         @keys.add("c-a", filter=editing | modal)
         def select_all(event):
-            buffer = event.current_buffer
-            if buffer.text:
-                buffer.cursor_position = len(buffer.text)
-                selection = SelectionState(original_cursor_position=0)
-                selection.enter_shift_mode()
-                buffer.selection_state = selection
+            select_buffer_text(event.current_buffer)
 
         @keys.add("c-c", filter=editing)
         def copy(event):
-            if event.current_buffer.selection_state:
-                event.app.clipboard.set_data(event.current_buffer.copy_selection())
+            copy_buffer_text(event.app, event.current_buffer)
 
         @keys.add("c-x", filter=editing)
         def cut(event):
-            if event.current_buffer.selection_state:
-                event.app.clipboard.set_data(event.current_buffer.cut_selection())
+            copy_buffer_text(event.app, event.current_buffer, cut=True)
 
         @keys.add("c-v", filter=editing)
         def paste(event):
-            buffer = event.current_buffer
-            start, end = buffer.document.selection_range()
-            value = event.app.clipboard.get_data().text
-            if value:
-                buffer.set_document(Document(buffer.text[:start] + value + buffer.text[end:], start + len(value)))
+            self.paste_text()
 
         @keys.add("escape", filter=presenting)
         @keys.add("f5", filter=presenting)

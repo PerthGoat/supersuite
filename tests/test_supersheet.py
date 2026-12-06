@@ -196,6 +196,23 @@ class SuperSheetTests(unittest.IsolatedAsyncioTestCase):
         await self.wait_for(lambda: "Undid cell edit" in self.rendered_text())
         self.assertEqual(self.editor.sheet.value((0, 2)), 36.0)
 
+    async def test_menu_returns_to_pending_formula_and_runs_insert_command(self):
+        self.pipe.send_text("=2+2\x1b[21~")
+        await self.wait_for(lambda: "New from template" in self.rendered_text())
+        self.assertIn("Ctrl+S ", self.rendered_text())
+        self.pipe.send_text("\x1b[C\x1b[C\x1b[C")
+        await self.wait_for(lambda: "Image as color ASCII" in self.rendered_text())
+        self.pipe.send_text("\x1b")
+        await self.wait_for(lambda: self.editor.app.layout.has_focus(self.editor.field))
+        self.assertEqual(self.editor.field.text, "=2+2")
+        self.assertEqual(self.editor.sheet.raw((0, 0)), "")
+
+        self.pipe.send_text("\x1br\x1b[B\r")
+        await self.wait_for(lambda: "Image file path" in self.rendered_text())
+        self.pipe.send_text("\x1b[21~\x1b")  # Menu shortcut is inactive while a dialog owns focus.
+        await self.wait_for(lambda: not self.editor.busy and self.editor.app.layout.has_focus(self.editor.grid))
+        self.assertEqual(self.editor.sheet.value((0, 0)), 4)
+
     async def test_save_open_and_scroll_to_last_cell(self):
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory) / "book"

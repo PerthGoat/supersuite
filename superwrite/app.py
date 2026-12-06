@@ -28,12 +28,12 @@ from prompt_toolkit.layout.margins import NumberedMargin, ScrollbarMargin
 from prompt_toolkit.layout.processors import Processor, TabsProcessor, Transformation, TransformationInput
 from prompt_toolkit.lexers import Lexer
 from prompt_toolkit.selection import SelectionState
-from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
-from prompt_toolkit.widgets import Button, Dialog, Label, MenuContainer, MenuItem, RadioList, TextArea
+from prompt_toolkit.widgets import Button, Dialog, Label, RadioList, TextArea
 
-from terminal_ui import (SPECIAL_CHARACTERS, TEXT_CASES, SuiteLayout, action_text, create_terminal_output,
-                         refresh_terminal_background)
+from terminal_ui import (FILE_SHORTCUTS, MENU_ACCELERATORS, MENU_HELP, SPECIAL_CHARACTERS, TEXT_CASES, SuiteLayout,
+                         SuiteMenu, action_text, bind_file_shortcuts, create_terminal_output, editor_tabs, editor_theme,
+                         editor_title, menu_item, refresh_terminal_background, title_line)
 from true_render import InlineRender, Scene
 
 from . import default_config_dir
@@ -46,14 +46,14 @@ from .raster_preview import DocumentPages
 from .system_fonts import system_font_families
 
 
-HELP = """SuperWrite • A word processor for your terminal
+HELP = f"""SuperWrite • A word processor for your terminal
 
 Start typing. Text wraps to the page's text width. Enter starts a paragraph.
 Use arrows, Home/End, Ctrl+Home/End and Page Up/Down to move.
 Hold Shift while moving to select, or Ctrl+A to select all.
 Ctrl+Space starts/stops a selection. Click to position the cursor.
 
-F10 / Alt+F,E,S,O,V,T,W,H     Open menus; arrows and Enter choose
+{MENU_HELP}{MENU_ACCELERATORS}\
 Esc                         Cancel a dialog, menu, search or selection
 F1                          This guide
 Ctrl+N / Ctrl+O              New / open (Tab completes file paths)
@@ -84,7 +84,7 @@ trueRender uses the installed family and point size. Both are saved and exported
 Tables are tab-separated editable rows. Insert > Table asks for rows/columns.
 Edit cells with arrows and tabs; each Enter starts a row. Tools can import
 CSV, sort selected paragraphs, or total a numeric table column.
-Mail merge substitutes {{column}} fields from a UTF-8 CSV header row into
+Mail merge substitutes {{{{column}}}} fields from a UTF-8 CSV header row into
 separate rich documents. Review and save each result in the Window menu.
 Macros record text edits and formatting, and replay relative to the cursor.
 Macro files are JSON data, never executable Python or shell commands.
@@ -312,10 +312,12 @@ class SuperWrite:
         self.editor.buffer.on_text_changed += self.text_changed
         self.editor.buffer.on_cursor_position_changed += self.cursor_changed
         self.bindings = self.make_bindings()
-        self.menus = MenuContainer(body=self.body(), menu_items=self.menu_items())
+        self.menus = SuiteMenu(self.body(), self.menu_items(),
+                               Condition(lambda: not self.dialog_depth and self.app.layout.has_focus(self.editor.buffer)))
+        self.menus.add_bindings(self.bindings)
         # Paint empty margins and padding too, so dismissing a float restores
         # the same background that was drawn before it opened.
-        self.root = HSplit([Window(FormattedTextControl(self.titlebar), height=1, style="class:title"), self.menus],
+        self.root = HSplit([title_line(self.titlebar), self.menus],
                            style="class:workspace")
         self.app = Application(layout=SuiteLayout(self.root, focused_element=self.editor),
                                key_bindings=self.bindings, full_screen=True, mouse_support=True,
@@ -331,30 +333,18 @@ class SuperWrite:
 
     @staticmethod
     def theme():
-        return Style.from_dict({
-            "": "bg:#102236 #dce5ec", "workspace": "bg:#102236 #dce5ec",
-            "title": "bg:#071521 #f2bc70 bold",
-            "menu-bar": "bg:#253e53 #d8e4ec", "menu-bar.selected-item": "bg:#f2bc70 #102236 bold",
-            "menu": "bg:#253e53 #e4edf3", "menu.border": "#7894a7",
-            "menu.selected-item": "bg:#f2bc70 #102236", "tabs": "bg:#172e42 #89a6bc",
-            "tab-active": "bg:#345267 #ffffff bold", "toolbar": "bg:#172e42 #b6c9d8",
+        return editor_theme({
             "ruler": "#89a6bc", "editor": "bg:#203b50 #e4edf3", "heading": "#f2bc70 bold",
             "pagebreak": "#f2bc70", "prefix": "#62c8c0", "code": "bg:#172e42 #7ed1c7",
-            "status": "bg:#253e53 #d7e5ee", "message": "bg:#071521 #f2bc70", "hint": "bg:#071521 #9bb4c7",
-            "scrollbar.background": "bg:#172e42", "scrollbar.button": "bg:#527187",
-            "selected-text": "bg:#46758d #ffffff", "dialog": "bg:#253e53 #edf3f7",
-            "dialog frame.label": "bg:#253e53 #f2bc70 bold", "dialog.body": "bg:#253e53 #edf3f7",
-            "dialog text-area": "bg:#102236 #ffffff", "button": "bg:#3c5b71 #ffffff",
             "dialog font-picker": "bg:#102236 #ffffff", "dialog font-picker.focused": "bg:#325369 #ffffff",
             "dialog font-picker.active": "bg:#46758d #ffffff bold", "dialog font-error": "#ffb395",
             "dialog font-picker.track": "bg:#102236 #597884", "dialog font-picker.thumb": "bg:#102236 #bce0ec",
-            "button.focused": "bg:#f2bc70 #102236 bold", "radio.selected": "#f2bc70",
             "line-number": "#58748c", "line-number.current": "#f2bc70",
             "object-selected": "bg:#365b6d #ffcc77 bold",
         })
 
     def titlebar(self) -> StyleAndTextTuples:
-        return [("", "  SuperWrite   /   " + (self.doc.title or "A room to write") + "   ·   1.0")]
+        return editor_title("SuperWrite", self.doc.title or "A room to write", self.doc.dirty)
 
     def body(self):
         paper = HSplit([
@@ -380,15 +370,8 @@ class SuperWrite:
         ])
 
     def tabs(self) -> StyleAndTextTuples:
-        result: StyleAndTextTuples = []
-        for index, doc in enumerate(self.documents):
-            name = doc.path.name if doc.path else f"Untitled {index+1}"
-            def select(event, i=index):
-                if event.event_type.value == "MOUSE_UP":
-                    self.switch(i)
-            result.append(("class:tab-active" if index == self.active else "class:tabs",
-                           f"  {index+1} {name}{' •' if doc.dirty else ''}  ", select))
-        return result
+        entries = ((doc.path.name if doc.path else "Untitled", doc.dirty) for doc in self.documents)
+        return editor_tabs(entries, self.active, self.switch)
 
     def toolbar(self):
         if item := self.current_object():
@@ -569,45 +552,45 @@ class SuperWrite:
         return await self.show(dialog, future, focus=radio)
 
     def menu_items(self):
-        def item(label, fn, *args):
-            return MenuItem(label, handler=lambda: self.start(fn, *args))
-        return [
-            MenuItem("File", children=[item("New                    Ctrl+N", self.new), item("New from template…", self.template),
-                item("Open…                  Ctrl+O", self.open), item("Insert file…", self.insert_file),
-                item("Save                   Ctrl+S", self.save), item("Save as…                   F4", self.save, True),
-                item("Export…", self.export), item("Print preview          Ctrl+P", self.preview),
-                item("Recover autosave…", self.recover), item("Close                      F7", self.close), item("Exit                   Ctrl+Q", self.quit)]),
-            MenuItem("Edit", children=[item("Undo                   Ctrl+Z", self.undo), item("Redo                   Ctrl+Y", self.redo),
-                item("Cut                    Ctrl+X", self.cut), item("Copy                   Ctrl+C", self.copy),
-                item("Paste                  Ctrl+V", self.paste), item("Select all             Ctrl+A", self.select_all),
-                item("Change case…", self.change_case), item("Sort paragraphs…", self.sort), item("Typeover                  Ins", self.toggle_overwrite)]),
-            MenuItem("Search", children=[item("Find…                  Ctrl+F", self.find), item("Find next                  F3", self.find_next),
-                item("Replace…                   F8", self.replace_dialog), item("Go to paragraph…       Ctrl+G", self.goto),
-                item("Set bookmark…", self.bookmark), item("Go to bookmark…", self.goto_bookmark)]),
-            MenuItem("Insert", children=[item("Date and time", self.insert_date),
+        def item(label, fn, *args, key=""):
+            return menu_item(label, lambda: self.start(fn, *args), key)
+        return {
+            "File": [item("New", self.new, key=FILE_SHORTCUTS["new"]), item("New from template…", self.template),
+                item("Open…", self.open, key=FILE_SHORTCUTS["open"]), item("Insert file…", self.insert_file),
+                item("Save", self.save, key=FILE_SHORTCUTS["save"]), item("Save as…", self.save, True, key=FILE_SHORTCUTS["save_as"]),
+                item("Export…", self.export), item("Print preview", self.preview, key="c-p"),
+                item("Recover autosave…", self.recover), item("Close", self.close, key=FILE_SHORTCUTS["close"]), item("Exit", self.quit, key=FILE_SHORTCUTS["quit"])],
+            "Edit": [item("Undo", self.undo, key="c-z"), item("Redo", self.redo, key="c-y"),
+                item("Cut", self.cut, key="c-x"), item("Copy", self.copy, key="c-c"),
+                item("Paste", self.paste, key="c-v"), item("Select all", self.select_all, key="c-a"),
+                item("Change case…", self.change_case), item("Sort paragraphs…", self.sort), item("Typeover", self.toggle_overwrite, key="insert")],
+            "Search": [item("Find…", self.find, key="c-f"), item("Find next", self.find_next, key="f3"),
+                item("Replace…", self.replace_dialog, key="f8"), item("Go to paragraph…", self.goto, key="c-g"),
+                item("Set bookmark…", self.bookmark), item("Go to bookmark…", self.goto_bookmark)],
+            "Insert": [item("Date and time", self.insert_date),
                 item("Bordered textbox…", self.insert_textbox), item("Image as color ASCII…", self.insert_image),
-                item("Select or deselect object  F12", self.toggle_object_selection),
+                item("Select or deselect object", self.toggle_object_selection, key="f12"),
                 item("Edit selected object…", self.edit_object), item("Object text flow…", self.object_flow),
                 item("Object border…", self.object_border),
-                item("Page break                 F9", self.insert, "\f"), item("Special character…", self.symbol),
+                item("Page break", self.insert, "\f", key="f9"), item("Special character…", self.symbol),
                 item("Table…", self.table), item("Endnote…", self.note), item("Document comment…", self.comment),
-                item("Table of contents", self.contents), item("Merge field…", self.merge_field)]),
-            MenuItem("Format", children=[item("Bold                   Ctrl+B", self.toggle_style, "bold"),
-                item("Italic                  Alt+I", self.toggle_style, "italic"), item("Underline              Ctrl+U", self.toggle_style, "underline"),
-                item("Strikeout", self.toggle_style, "strike"), item("Font…", self.font), item("Paragraph…", self.paragraph),
-                item("Style…", self.paragraph_style), item("Page setup…", self.page_setup), item("Document properties…", self.properties)]),
-            MenuItem("View", children=[item("Reveal codes               F2", self.toggle_codes), item("Line numbers", self.toggle_lines),
-                item("Print preview          Ctrl+P", self.preview), item("Toggle trueRender       Alt+P", self.true_render),
-                item("Switch trueRender pane  Alt+M", self.switch_raster_pane),
-                item("Word count", self.word_count), item("Notes and comments", self.show_notes)]),
-            MenuItem("Tools", children=[item("Check spelling             F5", self.spelling), item("Thesaurus shortlist…", self.thesaurus),
+                item("Table of contents", self.contents), item("Merge field…", self.merge_field)],
+            "Format": [item("Bold", self.toggle_style, "bold", key="c-b"),
+                item("Italic", self.toggle_style, "italic", key="escape i"), item("Underline", self.toggle_style, "underline", key="c-u"),
+                item("Strikethrough", self.toggle_style, "strike"), item("Font…", self.font), item("Paragraph…", self.paragraph),
+                item("Style…", self.paragraph_style), item("Page setup…", self.page_setup), item("Document properties…", self.properties)],
+            "View": [item("Reveal codes", self.toggle_codes, key="f2"), item("Line numbers", self.toggle_lines),
+                item("Print preview", self.preview, key="c-p"), item("Toggle trueRender", self.true_render, key="escape p"),
+                item("Switch trueRender pane", self.switch_raster_pane, key="escape m"),
+                item("Word count", self.word_count), item("Notes and comments", self.show_notes)],
+            "Tools": [item("Check spelling", self.spelling, key="f5"), item("Thesaurus shortlist…", self.thesaurus),
                 item("Import CSV table…", self.import_csv), item("Total table column…", self.table_total), item("Mail merge from CSV…", self.mail_merge),
-                item("Record / stop macro…", self.record_macro), item("Play macro…", self.play_macro)]),
-            MenuItem("Window", children=[item("Next document              F6", self.next_document, 1),
-                item("Previous document    Shift+F6", self.next_document, -1), item("Switch document…", self.pick_document)]),
-            MenuItem("Help", children=[item("Guide                      F1", self.info, "SuperWrite guide", HELP),
-                item("About", self.info, "About SuperWrite", "SuperWrite 1.0\nAn independent Python terminal word processor.\nInspired by the WordPerfect 8 for Unix CD and user guide.\nNo Corel binaries or resources are required or incorporated.\n\nSee README.md for the feature map and limitations.")]),
-        ]
+                item("Record / stop macro…", self.record_macro), item("Play macro…", self.play_macro)],
+            "Window": [item("Next document", self.next_document, 1, key="f6"),
+                item("Previous document", self.next_document, -1, key="s-f6"), item("Switch document…", self.pick_document)],
+            "Help": [item("Guide", self.info, "SuperWrite guide", HELP, key="f1"),
+                item("About", self.info, "About SuperWrite", "SuperWrite 1.0\nAn independent Python terminal word processor.\nInspired by the WordPerfect 8 for Unix CD and user guide.\nNo Corel binaries or resources are required or incorporated.\n\nSee README.md for the feature map and limitations.")],
+        }
 
     def make_bindings(self):
         kb = KeyBindings()
@@ -650,9 +633,11 @@ class SuperWrite:
             buffer.cursor_position = len(buffer.text)
             buffer.selection_state = SelectionState(original_cursor_position=0)
             buffer.selection_state.enter_shift_mode()
+        bind_file_shortcuts(kb, document, new=lambda: self.start(self.new), open=lambda: self.start(self.open),
+                            save=lambda: self.start(self.save), save_as=lambda: self.start(self.save, True),
+                            close=lambda: self.start(self.close), quit=lambda: self.start(self.quit))
         common_actions = [
-            ("c-n", self.new, ()), ("c-o", self.open, ()), ("c-s", self.save, ()), ("f4", self.save, (True,)),
-            ("c-q", self.quit, ()), ("f7", self.close, ()), ("f1", self.info, ("SuperWrite guide", HELP)),
+            ("f1", self.info, ("SuperWrite guide", HELP)),
             ("f2", self.toggle_codes, ()), ("c-p", self.preview, ()),
             ("f6", self.next_document, (1,)), ("f18", self.next_document, (-1,)),
             ("c-z", self.undo, ()), ("c-_", self.undo, ()), ("c-y", self.redo, ()),
@@ -729,32 +714,16 @@ class SuperWrite:
                 info = self.canvas_window.render_info
                 self.canvas.move_visual(rows * (max(1, info.window_height-1) if page and info else 1))
             kb.add(key, filter=flowed)(move_flowed)
-        @kb.add("f10", filter=available)
-        def menu(event):
-            if self.app.layout.has_focus(self.menus.window):
-                self.focus_document()
-            else:
-                self.menus.selected_menu = [0]
-                self.app.layout.focus(self.menus.window)
-        for letter, index in (("f", 0), ("e", 1), ("s", 2), ("i", 3), ("o", 4), ("v", 5), ("t", 6), ("w", 7), ("h", 8)):
-            # Alt+I opens Insert; Escape,I is used for italic only while editing.
-            if letter == "i":
-                continue
-            def open_menu(event, i=index):
-                self.menus.selected_menu = [i, 0]
-                self.app.layout.focus(self.menus.window)
-            kb.add("escape", letter, filter=available)(open_menu)
-        @kb.add("escape", filter=available | Condition(lambda: self.dialog_cancel is not None))
+        @kb.add("escape", filter=document | Condition(lambda: self.dialog_cancel is not None))
         def escape(event):
             if self.dialog_cancel:
                 self.dialog_cancel()
-            elif self.app.layout.has_focus(self.menus.window):
-                self.focus_document()
             elif self.selected_object is not None:
                 self.toggle_object_selection()
             else:
                 self.editor.buffer.exit_selection()
                 self.notify("Selection cleared")
+
         @kb.add("tab", filter=editing)
         def tab(event):
             self.insert("\t")

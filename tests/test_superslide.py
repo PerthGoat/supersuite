@@ -125,13 +125,13 @@ class SuperSlideTests(unittest.IsolatedAsyncioTestCase):
         return "\n".join("".join(row[x].char for x in range(100)) for row in screen.data_buffer.values())
 
     async def test_create_present_and_return_to_selected_slide(self):
-        self.pipe.send_text("Agenda\r- Review progress\r- Decide next steps\x0eClosing\tQuestions?")
+        self.pipe.send_text("Agenda\r- Review progress\r- Decide next steps\x1bnClosing\tQuestions?")
         await self.wait_for(lambda: "Questions?" in self.rendered_text())
         self.assertEqual(self.editor.slides, [
             Slide("Agenda", "- Review progress\n- Decide next steps"),
             Slide("Closing", "Questions?"),
         ])
-        self.pipe.send_text("\x1b[15~")
+        self.pipe.send_text("\x1bv\r")  # View > Present.
         await self.wait_for(lambda: "Slide 2 / 2" in self.rendered_text())
         self.pipe.send_text("\x1b[D")
         await self.wait_for(lambda: "• Review progress" in self.rendered_text())
@@ -152,7 +152,7 @@ class SuperSlideTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(load_deck(path), [Slide("Agenda", "Bring notes.")])
             self.assertFalse(self.editor.dirty)
 
-            self.pipe.send_text(" Also bring a timer.\x1bOQ")  # F2 asks about the unsaved edit.
+            self.pipe.send_text(" Also bring a timer.\x0e")  # Ctrl+N asks about the unsaved edit.
             await self.wait_for(lambda: "Unsaved changes" in self.rendered_text())
             self.pipe.send_text("\x1b")
             await self.wait_for(lambda: not self.editor.busy)
@@ -169,13 +169,13 @@ class SuperSlideTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.editor.dirty)
 
     async def test_duplicate_reorder_and_remove(self):
-        self.pipe.send_text("First\x0eSecond\x1b[17~")
+        self.pipe.send_text("First\x1bnSecond\x1b[17~")
         await self.wait_for(lambda: "Slide 3 of 3" in self.rendered_text())
         self.assertEqual(self.editor.slides[1:], [Slide("Second"), Slide("Second")])
         self.pipe.send_text("\x01Third\x1b\x1b[A")
         await self.wait_for(lambda: "Moved to slide 2" in self.rendered_text())
         self.assertEqual([slide.title for slide in self.editor.slides], ["First", "Third", "Second"])
-        self.pipe.send_text("\x1b[18~")
+        self.pipe.send_text("\x1bd")
         await self.wait_for(lambda: "Delete slide" in self.rendered_text())
         self.pipe.send_text("\r")
         await self.wait_for(lambda: "Slide deleted" in self.rendered_text())
@@ -221,7 +221,7 @@ class SuperSlideTests(unittest.IsolatedAsyncioTestCase):
         await self.wait_for(lambda: "Found on slide 2" in self.rendered_text())
         self.pipe.send_text("\t\x01\x16")  # Paste over slide 2's title.
         await self.wait_for(lambda: self.editor.slides[1].title == "Alpha")
-        self.pipe.send_text("\x0e\x1b[200~Third\x1b[201~\x1a\x1a")  # Undo the pasted title and the new slide.
+        self.pipe.send_text("\x1bn\x1b[200~Third\x1b[201~\x1a\x1a")  # Undo the pasted title and the new slide.
         await self.wait_for(lambda: len(self.editor.slides) == 2)
         self.assertEqual(self.editor.slides[1], Slide("Alpha", "Beta Alpha"))
         self.pipe.send_text("\x19")
@@ -238,7 +238,7 @@ class SuperSlideTests(unittest.IsolatedAsyncioTestCase):
         self.pipe.send_text("\x1a")
         await self.wait_for(lambda: self.editor.slides == slides)
 
-    async def test_command_picker_template_recovery_and_save_cleanup(self):
+    async def test_file_menu_template_recovery_and_save_cleanup(self):
         self.pipe.send_text("\x1b[21~")  # F10
         await self.wait_for(lambda: "New from template" in self.rendered_text())
         self.pipe.send_text("\x1b[B\r")
@@ -257,3 +257,9 @@ class SuperSlideTests(unittest.IsolatedAsyncioTestCase):
         self.pipe.send_text("\x01" + str(target) + "\r")
         await self.wait_for(lambda: target.exists() and not self.editor.busy)
         self.assertFalse(snapshot.exists())
+
+    async def test_format_menu_applies_to_previously_focused_body(self):
+        self.pipe.send_text("Title\tBody\x1bo\x1b[B\r")
+        await self.wait_for(lambda: self.editor.slides[0].body_style.italic)
+        self.assertFalse(self.editor.slides[0].title_style.italic)
+        self.assertTrue(self.editor.app.layout.has_focus(self.editor.body))

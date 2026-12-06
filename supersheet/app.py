@@ -22,25 +22,21 @@ from prompt_toolkit.keys import Keys
 from prompt_toolkit.layout import ConditionalContainer, Dimension, FloatContainer, HSplit, VSplit, Window
 from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.output import Output
-from prompt_toolkit.selection import SelectionState
-from prompt_toolkit.styles import Style
 from prompt_toolkit.widgets import TextArea
 
 from suite_files import Recovery, RecoveryStore
-from terminal_ui import (SPECIAL_CHARACTERS, TEXT_CASES, SuiteDialogs, SuiteLayout, action_text, check_spelling,
-                         create_terminal_output, literal_pattern, refresh_terminal_background, search_form)
+from terminal_ui import (FILE_SHORTCUTS, MENU_ACCELERATORS, MENU_HELP, SPECIAL_CHARACTERS, TEXT_CASES, SuiteDialogs,
+                         SuiteLayout, SuiteMenu, action_text, bind_file_shortcuts, check_spelling, clip_cells,
+                         copy_buffer_text, create_terminal_output, editor_tabs, editor_theme, editor_title,
+                         literal_pattern, menu_item, refresh_terminal_background, replace_buffer_selection,
+                         search_form, select_buffer_text, title_line)
 from true_render import InlineRender, Scene, open_view
 
 from .formulas import COLUMNS, ROWS, Address, CellError, FormulaError, cell_name, parse_address
 from .grid import Grid, value_text, visible_text
 from .sheet import NUMBER_FORMATS, Cell, Sheet, load_sheet, normalized
 
-THEME = Style.from_dict({
-    "workspace": "bg:#131f25 #e1eef1",
-    "brand": "bg:#103a3e #aef4e4 bold",
-    "file": "#d3e9eb",
-    "changed": "#ffd68d bold",
-    "toolbar": "bg:#25353e #d4e7eb",
+THEME = editor_theme({
     "address": "bg:#9debdc #0d3338 bold",
     "formula": "bg:#1c3038 #d8edf0",
     "formula-edit": "bg:#304952 #ffffff",
@@ -53,14 +49,6 @@ THEME = Style.from_dict({
     "grid-selected": "bg:#375a5d #e1fff8",
     "grid-rule": "bg:#243d46 #4b656e",
     "grid-error": "#ffc59d bold",
-    "status": "bg:#25353e #dbeef0",
-    "hint": "bg:#131f25 #a8c7d0",
-    "selected-text": "bg:#416d73 #ffffff",
-    "dialog.body": "bg:#263f48 #ebf5f7",
-    "dialog frame.label": "#9debdc bold",
-    "dialog text-area": "bg:#172a32 #ffffff",
-    "button": "bg:#385861 #ffffff",
-    "button.focused": "bg:#9debdc #103a3e bold",
 })
 
 HELP = (
@@ -82,8 +70,8 @@ HELP = (
     "Alt+P              Toggle live trueRender\n"
     "Alt+M              Switch trueRender between split and full pane\n"
     "Ctrl+P             Open read-only preview\n"
-    "F10                Commands including images, export and recovery\n"
-    "Ctrl+Q             Quit\n\n"
+    "Ctrl+Q / F7        Quit / close sheet\n\n"
+    + MENU_HELP + MENU_ACCELERATORS + "\n"
     "Start formulas with =, for example =A2*B2 or\n"
     "=SUM(C2:C8). Use +, -, *, / and parentheses.\n"
     "Functions include SUM, AVERAGE, MIN, MAX and COUNT.\n"
@@ -136,14 +124,16 @@ class SuperSheet:
             ConditionalContainer(Window(FormattedTextControl(self.raw_text), height=1, style="class:formula"),
                                  filter=Condition(lambda: not self.editing)),
         ])
-        self.root = FloatContainer(HSplit([
-            Window(FormattedTextControl(self.header), height=1, style="class:brand"),
-            Window(FormattedTextControl(self.toolbar), height=1, style="class:toolbar"),
+        workspace = HSplit([
+            ConditionalContainer(Window(FormattedTextControl(self.tab_bar), height=1, style="class:tabs"),
+                                 filter=Condition(lambda: len(self.tabs) > 1)),
             formula_bar,
             self.raster.attach(grid_window, lambda: self.app.output.get_size().columns),
             Window(FormattedTextControl(self.status), height=1, style="class:status"),
             Window(FormattedTextControl(self.hints), height=1, style="class:hint"),
-        ], style="class:workspace"), floats=[])
+        ])
+        self.menus = SuiteMenu(workspace, self.menu_items(), Condition(self.editor_focused))
+        self.root = FloatContainer(HSplit([title_line(self.header), self.menus], style="class:workspace"), floats=[])
         self.app: Application[None] = Application(
             layout=SuiteLayout(self.root, focused_element=grid_window), key_bindings=self.bindings(),
             full_screen=True, mouse_support=True, style=THEME, input=input,
@@ -158,20 +148,20 @@ class SuperSheet:
 
     def header(self) -> StyleAndTextTuples:
         name = visible_text(self.sheet.source.name) if self.sheet.source else "Untitled sheet"
-        fragments: StyleAndTextTuples = [("", "  SuperSheet  "), ("class:file", " /  " + name)]
-        if self.sheet.dirty:
-            fragments.append(("class:changed", "   • Unsaved"))
-        if len(self.tabs) > 1:
-            fragments.extend(action_text(f"   Sheet {self.active+1}/{len(self.tabs)}", lambda: self.start(self.pick_sheet)))
-        return fragments
+        return editor_title("SuperSheet", clip_cells(name, 45), self.sheet.dirty)
 
-    def toolbar(self) -> StyleAndTextTuples:
-        return (action_text("  Commands F10 ", lambda: self.start(self.commands))
-                + action_text(" New Ctrl+N ", lambda: self.start(self.new_sheet))
-                + action_text(" Open Ctrl+O ", lambda: self.start(self.open_sheet))
-                + action_text(" Save Ctrl+S ", lambda: self.start(self.save))
-                + action_text(" Go to Ctrl+G ", lambda: self.start(self.go_to))
-                + action_text(" trueRender Alt+P ", self.true_render))
+    def editor_focused(self) -> bool:
+        return not self.busy and (self.app.layout.has_focus(self.grid) or self.app.layout.has_focus(self.field))
+
+    def tab_bar(self) -> StyleAndTextTuples:
+        def switch(index: int):
+            if self.editor_focused() and index != self.active:
+                self.finish_edit(True)
+                self.switch_sheet(index)
+
+        entries = ((clip_cells(visible_text(tab.sheet.source.name), 28) if tab.sheet.source else "Untitled", tab.sheet.dirty)
+                   for tab in self.tabs)
+        return editor_tabs(entries, self.active, switch)
 
     def address(self) -> str:
         return cell_name(self.grid.cursor).center(10)
@@ -182,8 +172,8 @@ class SuperSheet:
 
     def hints(self) -> str:
         if self.editing:
-            return "  Enter Commit   Esc Cancel   Alt+Enter New line"
-        return "  Arrows Move   F2 Edit   Del Clear   Ctrl+Z Undo   Ctrl+Q Quit"
+            return "  Enter Commit   Esc Cancel   Alt+Enter New line   F10 Menus"
+        return "  Arrows Move   F2 Edit   Del Clear   F10 Menus   Ctrl+Q Quit"
 
     def status(self) -> str:
         if self.editing:
@@ -459,7 +449,7 @@ class SuperSheet:
         def ready():
             self.app.create_background_task(self.recovery.run(self.autosave_once, self.report))
             if self.recovery.entries(set()):
-                self.report("Recovery snapshots available in Commands (F10).")
+                self.report("Recovery snapshots available in File > Recover autosave.")
 
         self.app.run(pre_run=ready)
 
@@ -468,6 +458,9 @@ class SuperSheet:
         self.app.invalidate()
 
     def select_all(self):
+        if self.editing:
+            select_buffer_text(self.field.buffer)
+            return
         addresses = self.sheet.occupied()
         row = max((r for r, _ in addresses), default=0)
         column = max((c for _, c in addresses), default=0)
@@ -480,6 +473,9 @@ class SuperSheet:
         self.message = ""
 
     def copy(self, cut: bool = False):
+        if self.editing:
+            copy_buffer_text(self.app, self.field.buffer, cut=cut)
+            return
         top, left, bottom, right = self.grid.bounds
         addresses = self.sheet.occupied_in((top, left, bottom, right))
         self.clipboard = CellBlock(bottom-top+1, right-left+1,
@@ -487,6 +483,13 @@ class SuperSheet:
         if cut:
             self.sheet.edit_data(dict.fromkeys(addresses, Cell()), self.grid.cursor)
         self.message = f"{'Cut' if cut else 'Copied'} {cell_name((top, left))}:{cell_name((bottom, right))}"
+
+    def paste_clipboard(self):
+        if self.editing:
+            if text := self.app.clipboard.get_data().text:
+                replace_buffer_selection(self.field.buffer, text)
+        elif self.clipboard is not None:
+            self.paste(self.clipboard)
 
     def paste(self, data: CellBlock | list[list[Cell]]):
         if not data:
@@ -674,9 +677,6 @@ class SuperSheet:
         if char is not None:
             self.sheet.edit(self.grid.cursor, raw + char)
 
-    async def strikeout(self):
-        self.toggle_style("strike")
-
     async def spelling(self):
         fields = [(address, f"Cell {cell_name(address)}", raw) for address, raw in sorted(self.sheet.cells.items())
                   if not raw.startswith("=") and isinstance(self.sheet.value(address), str)]
@@ -688,23 +688,50 @@ class SuperSheet:
         count = await check_spelling(self.dialogs, self.recovery.directory.parent / "dictionary.txt", fields, correct)
         self.message = f"Spelling complete • {count} corrections" if count is not None else "Spelling check stopped"
 
-    async def commands(self):
-        commands = [
-            (self.new_tab, "New sheet in a tab"), (self.template, "New from template"),
-            (lambda: self.open_sheet(new_tab=True), "Open sheet in a tab"), (self.pick_sheet, "Switch sheet"),
-            (self.close_sheet, "Close sheet"), (lambda: self.save(save_as=True), "Save as   F4"),
-            (self.export, "Export a copy / print"), (self.recover, "Recover autosave"),
-            (self.find, "Find   Ctrl+F"), (self.replace_text, "Replace   F8"), (self.sort_rows, "Sort selected rows"),
-            (self.number_format, "Number format for selection"), (self.note, "Edit cell note"),
-            (self.change_case, "Change case of selected text cells"), (self.strikeout, "Toggle strikethrough"),
-            (self.symbol, "Insert special character"), (self.insert_date, "Insert today's date"),
-            (self.spelling, "Check spelling in text cells"),
-            (self.edit_image, "Embed or edit image as color ASCII"), (self.remove_image, "Remove cell image"),
-            (self.help, "Help   F1"),
-        ]
-        command = await self.dialogs.choose("SuperSheet commands", commands)
-        if command:
-            await command()
+    def menu_items(self):
+        def dialog(label: str, action: Callable[[], Awaitable[object]], shortcut: str = ""):
+            return menu_item(label, lambda: self.start(action), shortcut)
+
+        def grid_action(label: str, action: Callable[[], None], shortcut: str = ""):
+            def run():
+                self.finish_edit(True)
+                action()
+            return menu_item(label, run, shortcut)
+
+        return {
+            "File": [dialog("New", self.new_sheet, FILE_SHORTCUTS["new"]),
+                     dialog("New from template…", self.template), dialog("Open…", self.open_sheet, FILE_SHORTCUTS["open"]),
+                     dialog("Save", self.save, FILE_SHORTCUTS["save"]),
+                     dialog("Save as…", lambda: self.save(save_as=True), FILE_SHORTCUTS["save_as"]),
+                     dialog("Export…", self.export), menu_item("Print preview", self.preview, "c-p"),
+                     dialog("Recover autosave…", self.recover),
+                     dialog("Close", self.close_sheet, FILE_SHORTCUTS["close"]),
+                     dialog("Exit", self.quit, FILE_SHORTCUTS["quit"])],
+            "Edit": [grid_action("Undo", lambda: self.history(False), "c-z"),
+                     grid_action("Redo", lambda: self.history(True), "c-y"),
+                     menu_item("Cut", lambda: self.copy(cut=True), "c-x"), menu_item("Copy", self.copy, "c-c"),
+                     menu_item("Paste", self.paste_clipboard, "c-v"), menu_item("Select all", self.select_all, "c-a"),
+                     menu_item("Edit cell", self.begin_edit, "f2"), grid_action("Clear cell values", self.clear, "delete"),
+                     dialog("Change case…", self.change_case), dialog("Sort selected rows…", self.sort_rows)],
+            "Search": [dialog("Find…", self.find, "c-f"), grid_action("Find next", self.find_next, "f3"),
+                       dialog("Replace…", self.replace_text, "f8"), dialog("Go to cell…", self.go_to, "c-g")],
+            "Insert": [dialog("Today's date", self.insert_date), dialog("Image as color ASCII…", self.edit_image),
+                       dialog("Remove cell image", self.remove_image), dialog("Special character…", self.symbol),
+                       dialog("Cell note…", self.note)],
+            "Format": [grid_action("Bold", lambda: self.toggle_style("bold"), "c-b"),
+                       grid_action("Italic", lambda: self.toggle_style("italic"), "escape i"),
+                       grid_action("Underline", lambda: self.toggle_style("underline"), "c-u"),
+                       grid_action("Strikethrough", lambda: self.toggle_style("strike")),
+                       dialog("Number format…", self.number_format)],
+            "View": [menu_item("Print preview", self.preview, "c-p"),
+                     menu_item("Toggle trueRender", self.true_render, "escape p"),
+                     menu_item("Switch trueRender pane", lambda: self.raster.switch_pane(self.app), "escape m")],
+            "Tools": [dialog("Check spelling", self.spelling, "f5")],
+            "Window": [dialog("New sheet in a tab", self.new_tab),
+                       dialog("Open sheet in a tab…", lambda: self.open_sheet(new_tab=True)),
+                       dialog("Switch sheet…", self.pick_sheet)],
+            "Help": [dialog("Guide", self.help, "f1")],
+        }
 
     def true_render(self):
         if not self.busy:
@@ -736,6 +763,7 @@ class SuperSheet:
         idle = Condition(lambda: not self.editing and not self.busy and self.app.layout.has_focus(self.grid))
         editing = Condition(lambda: self.editing and not self.busy and self.app.layout.has_focus(self.field))
         modal = Condition(lambda: self.dialogs.cancel is not None)
+        self.menus.add_bindings(keys)
         keys.add("escape", "p", filter=idle | editing)(lambda event: self.true_render())
         self.raster.add_bindings(keys, idle | editing)
 
@@ -743,11 +771,12 @@ class SuperSheet:
         def preview(event):
             self.preview()
 
-        for key, command in (
-            ("c-n", self.new_sheet), ("c-o", self.open_sheet), ("c-s", self.save),
-            ("f4", lambda: self.save(save_as=True)), ("c-q", self.quit), ("c-g", self.go_to), ("f1", self.help),
-            ("c-f", self.find), ("f8", self.replace_text), ("f10", self.commands),
-        ):
+        bind_file_shortcuts(keys, idle | editing, new=lambda: self.start(self.new_sheet),
+                            open=lambda: self.start(self.open_sheet), save=lambda: self.start(self.save),
+                            save_as=lambda: self.start(lambda: self.save(save_as=True)),
+                            close=lambda: self.start(self.close_sheet), quit=lambda: self.start(self.quit))
+        for key, command in (("c-g", self.go_to), ("f1", self.help), ("c-f", self.find),
+                             ("f8", self.replace_text), ("f5", self.spelling)):
             def launch(event, action=command):
                 self.start(action)
             keys.add(key, filter=idle | editing)(launch)
@@ -789,22 +818,21 @@ class SuperSheet:
         def paste_terminal(event):
             self.paste_terminal(event.data)
 
-        @keys.add("c-a", filter=idle)
+        @keys.add("c-a", filter=idle | editing)
         def select_grid(event):
             self.select_all()
 
-        @keys.add("c-c", filter=idle)
+        @keys.add("c-c", filter=idle | editing)
         def copy(event):
             self.copy()
 
-        @keys.add("c-x", filter=idle)
+        @keys.add("c-x", filter=idle | editing)
         def cut(event):
             self.copy(cut=True)
 
-        @keys.add("c-v", filter=idle)
+        @keys.add("c-v", filter=idle | editing)
         def paste(event):
-            if self.clipboard is not None:
-                self.paste(self.clipboard)
+            self.paste_clipboard()
 
         @keys.add("c-b", filter=idle)
         def bold(event):
@@ -856,12 +884,8 @@ class SuperSheet:
         def cancel(event):
             self.finish_edit(False)
 
-        @keys.add("c-a", filter=editing | modal)
-        def select_all(event):
-            buffer = event.current_buffer
-            if buffer.text:
-                buffer.cursor_position = len(buffer.text)
-                buffer.selection_state = SelectionState(original_cursor_position=0)
-                buffer.selection_state.enter_shift_mode()
+        @keys.add("c-a", filter=modal)
+        def select_dialog_text(event):
+            select_buffer_text(event.current_buffer)
 
         return keys
