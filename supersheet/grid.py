@@ -54,10 +54,11 @@ def fit(text: str, width: int, *, right: bool = False) -> str:
 
 class Grid(UIControl):
     def __init__(self, sheet: Callable[[], Sheet], select: Callable[[Address, Address, Axis | None, bool], None],
-                 move: Callable[[int, int], None]):
+                 move: Callable[[int, int], None], *, preview_drag: Callable[[Bounds | None], None] | None = None):
         self.sheet = sheet
         self.select = select
         self.move = move
+        self.preview_drag = preview_drag
         self.cursor: Address = (0, 0)
         self.anchor: Address | None = None
         self.axis: Axis | None = None
@@ -79,6 +80,12 @@ class Grid(UIControl):
 
     def clear_drag(self):
         self.drag_start = self.drag_bounds = None
+
+    def cancel_drag(self):
+        had_preview = self.drag_bounds is not None
+        self.clear_drag()
+        if had_preview and self.preview_drag is not None:
+            self.preview_drag(None)
 
     def create_content(self, width: int, height: int) -> UIContent:
         self.height = max(1, height-1)
@@ -178,32 +185,38 @@ class Grid(UIControl):
     def mouse_handler(self, mouse_event: MouseEvent):
         kind, button = mouse_event.event_type, mouse_event.button
         if kind in (MouseEventType.SCROLL_UP, MouseEventType.SCROLL_DOWN):
-            self.clear_drag()
+            self.cancel_drag()
             self.move(-3 if kind == MouseEventType.SCROLL_UP else 3, 0)
             return None
         if kind == MouseEventType.MOUSE_MOVE and button != MouseButton.LEFT and self.drag_start:
-            self.clear_drag()
+            self.cancel_drag()
             return None
         if button != MouseButton.LEFT and not (kind == MouseEventType.MOUSE_UP and button == MouseButton.NONE):
             return NotImplemented
         target = self.hit(*mouse_event.position)
         if kind == MouseEventType.MOUSE_DOWN:
-            self.clear_drag()
+            self.cancel_drag()
             self.drag_start = target
             return None
         if kind == MouseEventType.MOUSE_MOVE and self.drag_start:
             first, axis = self.drag_start
             if target is not None and target[1] in (None, axis):
-                self.drag_bounds = selection_bounds(first, target[0], axis)
+                bounds = selection_bounds(first, target[0], axis)
+                if bounds != self.drag_bounds:
+                    self.drag_bounds = bounds
+                    if self.preview_drag is not None:
+                        self.preview_drag(bounds)
             return None
         if kind == MouseEventType.MOUSE_UP:
             start = self.drag_start or target
-            self.clear_drag()
             if start is not None and target is not None:
                 first, axis = start
                 last, end_axis = target
                 if end_axis in (None, axis):
+                    self.clear_drag()
                     extend = MouseModifier.SHIFT in mouse_event.modifiers
                     self.select(first, last, axis, extend)
+                    return None
+            self.cancel_drag()
             return None
         return NotImplemented

@@ -32,7 +32,7 @@ from terminal_ui import (FILE_SHORTCUTS, MENU_ACCELERATORS, MENU_HELP, SPECIAL_C
                          replacement_message, search_form, select_buffer_text, title_line)
 from true_render import InlineRender, Scene, open_view
 
-from .formulas import COLUMNS, ROWS, Address, CellError, FormulaError, cell_name, parse_address, range_name
+from .formulas import COLUMNS, ROWS, Address, Bounds, CellError, FormulaError, cell_name, parse_address, range_name
 from .grid import Axis, Grid, selection_bounds, value_text, visible_text
 from .sheet import EMPTY_CELL, NUMBER_FORMATS, Cell, Sheet, load_sheet, normalized
 
@@ -111,11 +111,13 @@ class SuperSheet:
         self.search = ("", False, False)
         self.last_match: tuple[Sheet, int, Address, tuple[str, bool, bool], int] | None = None
         self.clipboard: CellBlock | None = None
-        self.grid = Grid(lambda: self.sheet, self.select_grid_range, self.move)
+        self.grid = Grid(lambda: self.sheet, self.select_grid_range, self.move, preview_drag=self.preview_grid_range)
         self.editing = False
         self.busy = False
         self.message = ""
         self.field = TextArea(height=1, wrap_lines=False, style="class:formula-edit")
+        self.formula_drag: Document | None = None
+        self.updating_formula_drag = False
         self.field.buffer.on_text_changed += lambda _: self.clear_formula_reference()
         self.raster = InlineRender(self.raster_scene)
         self.raster_key = None
@@ -218,14 +220,11 @@ class SuperSheet:
         if self.editing:
             if self.field.text.startswith("="):
                 bounds = selection_bounds(first, last, axis)
+                # Save the draft from before the gesture so the drag is one undo step.
+                self.preview_grid_range(None)
                 buffer = self.field.buffer
-                start, end = buffer.document.selection_range()
-                # Keep the formula marker when the caret or selection includes it.
-                start, end = max(1, start), max(1, end)
-                reference = range_name(bounds)
                 buffer.save_to_undo_stack()
-                buffer.set_document(Document(buffer.text[:start] + reference + buffer.text[end:],
-                                             start + len(reference)))
+                buffer.set_document(self.formula_with_reference(buffer.document, bounds))
                 self.grid.reference = bounds
                 self.app.invalidate()
                 return
@@ -245,9 +244,44 @@ class SuperSheet:
 
     def select_cell(self, address: Address):
         if 0 <= address[0] < ROWS and 0 <= address[1] < COLUMNS:
+            self.grid.cancel_drag()
             self.select_grid_range(address, address, None, False)
 
+    @staticmethod
+    def formula_with_reference(document: Document, bounds: Bounds) -> Document:
+        start, end = document.selection_range()
+        # Keep the formula marker when the caret or selection includes it.
+        start, end = max(1, start), max(1, end)
+        reference = range_name(bounds)
+        return Document(document.text[:start] + reference + document.text[end:], start + len(reference))
+
+    def preview_grid_range(self, bounds: Bounds | None):
+        buffer = self.field.buffer
+        if bounds is None:
+            original = self.formula_drag
+            if original is None:
+                return
+            document = original
+            self.formula_drag = None
+        else:
+            if self.busy or not self.editing or not buffer.text.startswith("="):
+                return
+            if self.formula_drag is None:
+                self.formula_drag = buffer.document
+            document = self.formula_with_reference(self.formula_drag, bounds)
+
+        self.updating_formula_drag = True
+        try:
+            buffer.set_document(document)
+            buffer.selection_state = document.selection
+        finally:
+            self.updating_formula_drag = False
+        self.app.invalidate()
+
     def clear_formula_reference(self):
+        if self.updating_formula_drag:
+            return
+        self.formula_drag = None
         self.grid.reference = None
         self.grid.clear_drag()
 

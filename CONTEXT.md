@@ -20,7 +20,7 @@ Each open document owns an independent `Recovery` in `suite_files.py`. Recovery 
 
 SuperWrite bulk replacement copies spans in one pass and remaps bookmarks and object anchors. SuperSheet sorts only occupied cells within the requested range, including formatting and images. `tests/test_fuzz.py` uses fixed seeds and reference implementations to check these optimizations, rich editing, rendering, and native file validation.
 
-In SuperSheet, click or drag on the grid to insert references into the active formula draft. The edit address stays fixed. Column and row headers produce references such as `B:D` and `2:4`, which aggregates resolve using the sheet limits and the same sparse evaluation as rectangular ranges. Without a formula edit, the same grid gestures select cells, rows, or columns.
+In SuperSheet, click or drag on the grid to insert references into the active formula draft. The edit address stays fixed. While dragging, the formula bar updates the reference in place. Releasing over a valid target finalizes one formula-bar undo step. Releasing over an incompatible grid target restores the draft. Column and row headers produce references such as `B:D` and `2:4`, which aggregates resolve using the sheet limits and the same sparse evaluation as rectangular ranges. Without a formula edit, the same grid gestures select cells, rows, or columns.
 
 ## Verification
 

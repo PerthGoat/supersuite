@@ -242,10 +242,13 @@ class SuperSheetTests(unittest.IsolatedAsyncioTestCase):
         await self.wait_for(lambda: self.editor.field.text == "=SUM(")
         self.mouse(2, 2)
         self.mouse(1, 1, 32)
-        await self.wait_for(lambda: self.editor.grid.drag_bounds == (1, 1, 2, 2))
-        self.assertEqual(self.editor.field.text, "=SUM(")
+        await self.wait_for(lambda: "=SUM(B2:C3" in self.rendered_text())
+        self.assertEqual(self.editor.field.text, "=SUM(B2:C3")
+        self.assertEqual(self.editor.grid.drag_bounds, (1, 1, 2, 2))
+        self.assertEqual(self.editor.sheet.raw((0, 0)), "")
         self.mouse(1, 1, release=True)
-        await self.wait_for(lambda: self.editor.field.text == "=SUM(B2:C3")
+        await self.wait_for(lambda: self.editor.grid.reference == (1, 1, 2, 2))
+        self.assertEqual(self.editor.field.text, "=SUM(B2:C3")
         self.pipe.send_text(",")
         await self.wait_for(lambda: self.editor.field.text.endswith(","))
         self.click(None, 1)
@@ -258,6 +261,39 @@ class SuperSheetTests(unittest.IsolatedAsyncioTestCase):
         await self.wait_for(lambda: not self.editor.editing)
         self.assertEqual(self.editor.sheet.value((0, 0)), 18)
         self.assertIsNone(self.editor.grid.reference)
+
+    async def test_formula_drag_updates_selected_text_and_undoes_as_one_edit(self):
+        self.editor.replace_sheet(Sheet({(0, 0): "=SUM(100)+4"}))
+        self.pipe.send_text("\x1bOQ" + "\x1b[D"*3 + "\x1b[1;2D"*3)
+        buffer = self.editor.field.buffer
+        await self.wait_for(lambda: buffer.document.selection_range() == (5, 8))
+        self.mouse(1, 1)
+        self.mouse(2, 2, 32)
+        await self.wait_for(lambda: buffer.text == "=SUM(B2:C3)+4")
+        self.mouse(3, 3, 32)
+        await self.wait_for(lambda: buffer.text == "=SUM(B2:D4)+4")
+        self.assertEqual(buffer.cursor_position, len("=SUM(B2:D4"))
+        self.assertTrue(self.editor.app.layout.has_focus(self.editor.field))
+        self.mouse(2, 3, release=True)
+        await self.wait_for(lambda: self.editor.grid.reference == (1, 1, 2, 3))
+        self.assertEqual(buffer.text, "=SUM(B2:D3)+4")
+        self.pipe.send_text("\x1f")  # Undo the entire reference insertion.
+        await self.wait_for(lambda: buffer.text == "=SUM(100)+4")
+        self.assertEqual(self.editor.sheet.raw((0, 0)), "=SUM(100)+4")
+
+    async def test_invalid_formula_drag_release_restores_draft(self):
+        self.pipe.send_text("=SUM(100)\x1b[D")
+        buffer = self.editor.field.buffer
+        await self.wait_for(lambda: buffer.text == "=SUM(100)" and buffer.cursor_position == 8)
+        self.mouse(1, 1)
+        self.mouse(2, 2, 32)
+        await self.wait_for(lambda: buffer.text == "=SUM(100B2:C3)")
+        self.mouse(2, None, release=True)
+        await self.wait_for(lambda: buffer.text == "=SUM(100)")
+        self.assertEqual(buffer.cursor_position, 8)
+        self.assertIsNone(self.editor.grid.drag_bounds)
+        self.assertIsNone(self.editor.grid.reference)
+        self.assertTrue(self.editor.app.layout.has_focus(self.editor.field))
 
     async def test_grid_drag_header_selection_and_nonformula_click(self):
         self.mouse(2, 2)
