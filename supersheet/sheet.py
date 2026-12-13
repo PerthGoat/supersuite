@@ -130,10 +130,12 @@ class Sheet:
 
     def _write_cells(self, changes: dict[Address, Cell]):
         for address, cell in changes.items():
-            if cell.raw:
-                self.cells[address] = cell.raw
-            else:
-                self.cells.pop(address, None)
+            if self.raw(address) != cell.raw:
+                if cell.raw:
+                    self.cells[address] = cell.raw
+                else:
+                    self.cells.pop(address, None)
+                self.cache.clear()
             if cell.properties != DEFAULT_PROPERTIES:
                 self.properties[address] = cell.properties
             else:
@@ -142,7 +144,6 @@ class Sheet:
                 self.images[address] = cell.image
             else:
                 self.images.pop(address, None)
-        self.cache.clear()
         self.revision += 1
 
     def edit_cells(self, changes: Mapping[Address, str], focus: Address):
@@ -181,6 +182,10 @@ class Sheet:
         return None
 
     def value(self, address: Address) -> Value:
+        if address not in self.cells:
+            return None
+        if address in self.cache:
+            return self.cache[address]
         try:
             return self._value(address, set())
         except FormulaError as exc:

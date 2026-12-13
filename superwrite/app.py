@@ -4,13 +4,13 @@ from __future__ import annotations
 import asyncio
 import bisect
 import csv
-import hashlib
 import inspect
 import json
 import re
 from collections.abc import Callable
 from dataclasses import asdict, replace
 from datetime import datetime
+from itertools import islice
 from pathlib import Path
 
 from prompt_toolkit import Application
@@ -31,9 +31,10 @@ from prompt_toolkit.selection import SelectionState
 from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import Button, Dialog, Label, RadioList, TextArea
 
+from suite_files import RecoveryStore
 from terminal_ui import (FILE_SHORTCUTS, MENU_ACCELERATORS, MENU_HELP, SPECIAL_CHARACTERS, TEXT_CASES, SuiteLayout,
-                         SuiteMenu, action_text, bind_file_shortcuts, create_terminal_output, editor_tabs, editor_theme,
-                         editor_title, menu_item, refresh_terminal_background, title_line)
+                         SuiteMenu, action_text, create_terminal_output, editor_tabs, editor_theme,
+                         editor_title, form_buttons, menu_item, refresh_terminal_background, replacement_message, title_line)
 from true_render import InlineRender, Scene
 
 from . import default_config_dir
@@ -284,9 +285,8 @@ class SuperWrite:
         self.recorded = []
         self.replaying = False
         self.config_dir = Path(config_dir) if config_dir is not None else default_config_dir()
-        self.recovery_dir = self.config_dir / "recovery"
         self.config_dir.mkdir(parents=True, exist_ok=True)
-        self.recovery_dir.mkdir(exist_ok=True)
+        self.recovery = RecoveryStore(self.config_dir, ".twp")
         self.macros = {}
         try:
             self.macros = json.loads((self.config_dir / "macros.json").read_text(encoding="utf-8"))
@@ -522,7 +522,7 @@ class SuperWrite:
                 return True
             control.buffer.accept_handler = accept
         dialog = Dialog(title=title, body=HSplit(body, padding=1),
-                        buttons=[Button(text=b, handler=lambda label=b: finish(label)) for b in buttons],
+                        buttons=form_buttons(buttons, finish),
                         width=Dimension(preferred=78))
         return await self.show(dialog, future, focus=controls[0] if controls else None)
 
@@ -633,12 +633,9 @@ class SuperWrite:
             buffer.cursor_position = len(buffer.text)
             buffer.selection_state = SelectionState(original_cursor_position=0)
             buffer.selection_state.enter_shift_mode()
-        bind_file_shortcuts(kb, document, new=lambda: self.start(self.new), open=lambda: self.start(self.open),
-                            save=lambda: self.start(self.save), save_as=lambda: self.start(self.save, True),
-                            close=lambda: self.start(self.close), quit=lambda: self.start(self.quit))
         common_actions = [
             ("f1", self.info, ("SuperWrite guide", HELP)),
-            ("f2", self.toggle_codes, ()), ("c-p", self.preview, ()),
+            ("f2", self.toggle_codes, ()),
             ("f6", self.next_document, (1,)), ("f18", self.next_document, (-1,)),
             ("c-z", self.undo, ()), ("c-_", self.undo, ()), ("c-y", self.redo, ()),
         ]
@@ -1161,7 +1158,10 @@ class SuperWrite:
     async def save(self, save_as=False):
         path = self.doc.path
         if save_as or path is None or path.suffix.lower() != ".twp":
-            result = await self.form("Save rich document", [("File path (.twp)", str(path.with_suffix('.twp')) if path else str(Path.cwd() / "Untitled.twp"))],
+            suggested = path.with_suffix(".twp") if path else Path.cwd() / "Untitled.twp"
+            if path and path.name.lower().endswith(".twp.bak"):
+                suggested = path.with_suffix("")
+            result = await self.form("Save rich document", [("File path (.twp)", str(suggested))],
                                      "Preserves all formatting. Existing versions are kept as .bak.")
             if not result:
                 return False
@@ -1172,9 +1172,7 @@ class SuperWrite:
                 raise ValueError("That file is open in another document. Switch to it first.")
             if not await self.confirm_overwrite(path):
                 return False
-        old_recovery = self.recovery_path(self.doc)
         save_document(self.doc, path)
-        old_recovery.unlink(missing_ok=True)
         self.clear_recovery(self.doc)
         self.notify(f"Saved {path}")
         return True
@@ -1228,51 +1226,28 @@ class SuperWrite:
         if value is not None:
             self.switch(value)
 
-    def recovery_path(self, doc):
-        if doc._recovery_id is None:
-            import uuid
-            doc._recovery_id = uuid.uuid4().hex
-        key = str(doc.path) if doc.path else doc._recovery_id
-        return self.recovery_dir / (hashlib.sha256(key.encode()).hexdigest()[:24] + ".twp")
+    def recovery_path(self, doc: RichDocument) -> Path:
+        return self.recovery.path(doc.recovery)
 
     def autosave_once(self):
         for doc in self.documents:
             if doc.dirty:
                 payload = doc.to_dict()
                 payload["recovery_source"] = str(doc.path) if doc.path else "Untitled"
-                atomic_write(self.recovery_path(doc), (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+                self.recovery.write(doc.recovery, (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
+            else:
+                self.recovery.clear(doc.recovery, include_original=False, keep=doc.path)
 
     def clear_recovery(self, doc):
-        self.recovery_path(doc).unlink(missing_ok=True)
-        if doc._recovered_from is not None:
-            doc._recovered_from.unlink(missing_ok=True)
-
-    async def autosave_loop(self):
-        while True:
-            await asyncio.sleep(30)
-            try:
-                self.autosave_once()
-            except OSError as exc:
-                self.notify(f"Recovery snapshot failed: {exc}")
+        self.recovery.clear(doc.recovery, keep=doc.path)
 
     async def recover(self):
-        entries = []
-        for path in self.recovery_dir.glob("*.twp"):
-            try:
-                modified = path.stat().st_mtime
-                data = json.loads(path.read_text(encoding="utf-8"))
-                source = data.get("recovery_source", path.name) if isinstance(data, dict) else None
-                if isinstance(source, str):
-                    entries.append((modified, str(path), f"{source}  {datetime.fromtimestamp(modified):%m/%d %H:%M}"))
-                del data
-            except (OSError, ValueError, RecursionError):
-                continue
-        choices = [(path, label) for _, path, label in sorted(entries, reverse=True)]
+        choices = self.recovery.entries(active=(doc.recovery for doc in self.documents))
         value = await self.choose("Recover autosave", choices, "Recovered copies open as unsaved documents. Originals stay on disk.")
         if value:
             doc = load_document(value)
             doc.path, doc._saved = None, None
-            doc._recovered_from = Path(value)
+            doc.recovery.original = Path(value)
             self.documents.append(doc)
             self.switch(len(self.documents)-1)
             self.notify("Recovered copy — save it to keep your changes")
@@ -1319,7 +1294,7 @@ class SuperWrite:
         if result[0] == "Replace all":
             count = self.doc.replace_all(query, value, *self.search[1:])
             self.sync()
-            self.notify(f"Replaced {count} occurrences")
+            self.notify(replacement_message(count))
         else:
             match = self.doc.find(query, self.editor.buffer.cursor_position, *self.search[1:])
             if not match:
@@ -1435,7 +1410,7 @@ class SuperWrite:
                 raise ValueError("CSV requires nonempty column names in its first row.")
             if len(reader.fieldnames) != len(set(reader.fieldnames)):
                 raise ValueError("CSV column names must be unique.")
-            records = list(reader)
+            records = list(islice(reader, 1001))
             if any(None in row or any(value is None for value in row.values()) for row in records):
                 raise ValueError("CSV rows must have the same number of columns as the header.")
             if len(records) > 1000:
@@ -1726,8 +1701,8 @@ class SuperWrite:
 
     def run(self):
         def ready():
-            self.app.create_background_task(self.autosave_loop())
-            count = len(list(self.recovery_dir.glob("*.twp")))
+            self.app.create_background_task(self.recovery.run(self.autosave_once, self.notify))
+            count = len(self.recovery.entries())
             if count:
                 self.notify(f"{count} recovery snapshot(s) available — File > Recover autosave")
         self.app.run(pre_run=ready)

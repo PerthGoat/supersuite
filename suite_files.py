@@ -4,7 +4,7 @@ import json
 import os
 import shutil
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -23,7 +23,11 @@ def atomic_write(path: Path | str, payload: bytes, backup: bool = False) -> Path
             stream.flush()
             os.fsync(stream.fileno())
         if backup and path.exists():
-            shutil.copy2(path, str(path) + ".bak")
+            # A failed copy must leave the last complete backup usable.
+            with tempfile.TemporaryDirectory(dir=path.parent, prefix=".supersuite-") as folder:
+                staged = Path(folder) / "backup"
+                shutil.copy2(path, staged)
+                os.replace(staged, str(path) + ".bak")
         os.replace(temp, path)
     finally:
         if temp is not None:
@@ -60,14 +64,20 @@ class RecoveryStore:
                 recovery.original.unlink(missing_ok=True)
             recovery.original = None
 
-    def entries(self, exclude: set[Path]) -> list[tuple[Path, str]]:
+    def entries(self, exclude: Iterable[Path] = (), *, active: Iterable[Recovery] = ()) -> list[tuple[Path, str]]:
+        excluded = set(exclude)
+        for recovery in active:
+            excluded.add(self.path(recovery))
+            if recovery.original is not None:
+                excluded.add(recovery.original)
         entries = []
         for path in self.directory.glob("*" + self.suffix):
-            if path in exclude:
+            if path in excluded:
                 continue
             try:
                 data = json.loads(path.read_bytes())
                 source = data.get("recovery_source") if isinstance(data, dict) else None
+                del data
                 if isinstance(source, str):
                     entries.append((path.stat().st_mtime, path, source))
             except (OSError, ValueError, RecursionError):

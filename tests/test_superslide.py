@@ -238,6 +238,24 @@ class SuperSlideTests(unittest.IsolatedAsyncioTestCase):
         self.pipe.send_text("\x1a")
         await self.wait_for(lambda: self.editor.slides == slides)
 
+    async def test_undo_restores_pre_edit_caret_and_bounds_field_history(self):
+        self.editor.set_deck([Slide("abcdef")], None)
+        buffer = self.editor.title.buffer
+        buffer.cursor_position = 2
+        self.pipe.send_text("\x1b[200~XYZ\x1b[201~")
+        await self.wait_for(lambda: self.editor.title.text == "abXYZcdef")
+        self.pipe.send_text("\x1a")
+        await self.wait_for(lambda: self.editor.title.text == "abcdef")
+        self.assertEqual(buffer.cursor_position, 2)
+        self.pipe.send_text("\x19")
+        await self.wait_for(lambda: self.editor.title.text == "abXYZcdef")
+        self.assertEqual(buffer.cursor_position, 5)
+        for _ in range(350):
+            buffer.save_to_undo_stack()
+            self.editor.insert_text("a")
+        self.assertEqual(len(self.editor.deck.undo), 300)
+        self.assertFalse(buffer._undo_stack)
+
     async def test_file_menu_template_recovery_and_save_cleanup(self):
         self.pipe.send_text("\x1b[21~")  # F10
         await self.wait_for(lambda: "New from template" in self.rendered_text())

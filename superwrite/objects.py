@@ -130,6 +130,8 @@ def raster_advance(char: str, size: int, face: FontFace | None) -> int:
 
 def object_cells(item: DocumentObject) -> tuple[tuple[Cell, ...], ...]:
     # Moving or changing flow must reuse the rendered pixels during a drag.
+    if item.kind == "image" and item.border == "none":
+        return image_cells(item.image, item.width, item.height)
     return _render_object(replace(item, anchor=0, x=0, y=0, flow="square", name=""))
 
 

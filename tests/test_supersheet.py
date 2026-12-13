@@ -19,6 +19,16 @@ from superwrite.objects import DocumentObject, EmbeddedImage, import_image, obje
 
 
 class SheetTests(unittest.TestCase):
+    def test_formatting_preserves_cached_formulas_until_values_change(self):
+        sheet = Sheet({(0, 0): "2", (0, 1): "=A1+3"})
+        self.assertEqual(sheet.value((0, 1)), 5)
+        sheet.edit_data({(0, 0): Cell("2", CellProperties(bold=True))}, (0, 0))
+        self.assertEqual(sheet.cache[(0, 1)], 5)
+        sheet.undo()
+        self.assertEqual(sheet.cache[(0, 1)], 5)
+        sheet.edit((0, 0), "4")
+        self.assertEqual(sheet.value((0, 1)), 7)
+
     def test_formula_calculation_and_recalculation_through_history(self):
         sheet = Sheet({(0, 0): "10", (1, 0): "2.5", (0, 1): "Notes", (0, 2): "=2*(A1+A2)-1",
                        (1, 2): "=sum(A2:B1, +3)", (2, 2): "=AVERAGE(A1:A3)",

@@ -9,6 +9,7 @@ from itertools import groupby
 from pathlib import Path
 from typing import TypeAlias
 
+from suite_files import Recovery
 from terminal_ui import literal_pattern
 
 from .objects import DocumentObject, compose
@@ -100,8 +101,7 @@ class RichDocument:
         self.bookmarks: dict[str, int] = {}
         self.objects: list[DocumentObject] = []
         self.path: Path | None = None
-        self._recovery_id: str | None = None
-        self._recovered_from: Path | None = None
+        self.recovery = Recovery()
         self.cursor = 0
         self._undo: list[HistoryEntry] = []
         self._redo: list[HistoryEntry] = []
@@ -234,13 +234,46 @@ class RichDocument:
     def replace_all(self, query, replacement, case=False, whole=False):
         if not query:
             return 0
-        matches = list(literal_pattern(query, case, whole).finditer(self.text))
-        if matches:
-            self.checkpoint()
-            for match in reversed(matches):
-                style = self.styles[match.start()] if self.styles else TextStyle()
-                self.replace(*match.span(), replacement, style, record=False)
-        return len(matches)
+        matches = literal_pattern(query, case, whole).finditer(self.text)
+        replacement = replacement.replace("\r\n", "\n").replace("\r", "\n")
+        newlines = replacement.count("\n")
+        # Copy each unchanged span once. New text inherits the first matched
+        # character's style and each inserted break inherits its paragraph.
+        text: list[str] = []
+        styles: list[TextStyle] = []
+        paragraphs = [self.paragraphs[0]]
+        anchors = sorted(set(self.bookmarks.values()) | {item.anchor for item in self.objects}, reverse=True)
+        mapped: dict[int, int] = {}
+        cursor = self.cursor
+        previous = row = delta = count = 0
+        for match in matches:
+            start, end = match.span()
+            if not count:
+                cursor = start + len(replacement)
+            count += 1
+            text.extend((self.text[previous:start], replacement))
+            styles.extend(self.styles[previous:start])
+            styles.extend([self.styles[start]] * len(replacement))
+            first = row + self.text.count("\n", previous, start)
+            paragraphs.extend(self.paragraphs[row+1:first+1])
+            paragraphs.extend([self.paragraphs[first]] * newlines)
+            row = first + self.text.count("\n", start, end)
+            while anchors and anchors[-1] < end:
+                position = anchors.pop()
+                mapped[position] = min(position, start) + delta
+            delta += len(replacement) - (end-start)
+            previous = end
+        if not count:
+            return 0
+        self.checkpoint()
+        text.append(self.text[previous:])
+        styles.extend(self.styles[previous:])
+        paragraphs.extend(self.paragraphs[row+1:])
+        self.text, self.styles, self.paragraphs = "".join(text), styles, paragraphs
+        self.bookmarks = {key: mapped.get(pos, pos+delta) for key, pos in self.bookmarks.items()}
+        self.objects = [replace(item, anchor=mapped.get(item.anchor, item.anchor+delta)) for item in self.objects]
+        self.cursor = cursor
+        return count
 
     def word_count(self) -> int:
         count, text = self._word_count

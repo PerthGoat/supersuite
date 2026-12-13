@@ -8,6 +8,7 @@ from pathlib import Path
 from re import Match
 
 from prompt_toolkit import Application
+from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.document import Document
 from prompt_toolkit.filters import Condition
 from prompt_toolkit.formatted_text import StyleAndTextTuples
@@ -26,10 +27,10 @@ from prompt_toolkit.widgets import TextArea
 from suite_files import RecoveryStore
 from superwrite.model import TextStyle
 from terminal_ui import (FILE_SHORTCUTS, MENU_ACCELERATORS, MENU_HELP, SPECIAL_CHARACTERS, TEXT_CASES, SuiteDialogs,
-                         SuiteLayout, SuiteMenu, action_text, bind_file_shortcuts, check_spelling, clip_cells,
+                         SuiteLayout, SuiteMenu, action_text, check_spelling, clip_cells,
                          copy_buffer_text, create_terminal_output, editor_tabs, editor_theme, editor_title,
                          literal_pattern, menu_item, refresh_terminal_background, replace_buffer_selection,
-                         search_form, select_buffer_text, title_line)
+                         replacement_message, search_form, select_buffer_text, title_line)
 from true_render import InlineRender, Scene, open_view
 
 from .deck import IMAGE_WIDTH, Deck, DeckState, Slide, deck_bytes, demo_deck, emphasis, export_deck, load_deck, save_deck
@@ -77,8 +78,10 @@ class SuperSlide:
         self.raster_frame: Scene | None = None
         self.preview = Window(self.presentation, height=Dimension(min=1),
                               get_vertical_scroll=lambda window: self.presentation.top)
+        self._carets: dict[Buffer, int] = {}
         for field in (self.title, self.body):
             field.buffer.on_text_changed += self.update_slide
+            field.buffer.on_cursor_position_changed += self.remember_caret
         self.load_fields()
 
         self.menus = SuiteMenu(self.editor(), self.menu_items(), Condition(self.editor_focused))
@@ -222,23 +225,31 @@ class SuperSlide:
                 + action_text("   Esc Back to editor", self.stop_presenting)
                 + action_text("   trueRender", self.true_render))
 
-    def update_slide(self, buffer):
+    def remember_caret(self, buffer: Buffer):
+        self._carets[buffer] = buffer.cursor_position
+
+    def update_slide(self, buffer: Buffer):
         if self.syncing:
             return
-        title = self.title.text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
-        body = self.body.text.replace("\r\n", "\n").replace("\r", "\n")
+        # The deck already keeps bounded undo history. TextArea would also
+        # retain a separate, unbounded stack of old strings for each field.
+        buffer._undo_stack.clear()
+        buffer._redo_stack.clear()
+        is_title = buffer is self.title.buffer
+        clean = buffer.text.replace("\r\n", "\n").replace("\r", "\n")
+        if is_title:
+            clean = clean.replace("\n", " ")
         slide = self.slides[self.index]
-        updated = replace(slide, title=title, body=body)
-        if updated != slide:
-            is_title = buffer is self.title.buffer
-            position = buffer.cursor_position
-            self.checkpoint((is_title, position))
-            self.slides[self.index] = updated
-        clean = title if buffer is self.title.buffer else body
+        if clean != (slide.title if is_title else slide.body):
+            # Buffer.set_document fires the text event before the cursor event.
+            self.checkpoint((is_title, self._carets[buffer]))
+            self.slides[self.index] = replace(slide, title=clean) if is_title else replace(slide, body=clean)
         if buffer.text != clean:
             self.syncing = True
             try:
-                buffer.set_document(Document(clean, min(buffer.cursor_position, len(clean))))
+                position = buffer.cursor_position
+                position -= buffer.text.count("\r\n", 0, position)
+                buffer.set_document(Document(clean, position))
             finally:
                 self.syncing = False
         self.message = ""
@@ -271,6 +282,8 @@ class SuperSlide:
         try:
             self.title.buffer.reset(Document(slide.title, len(slide.title)))
             self.body.buffer.reset(Document(slide.body, 0))
+            self.remember_caret(self.title.buffer)
+            self.remember_caret(self.body.buffer)
         finally:
             self.syncing = False
 
@@ -496,25 +509,10 @@ class SuperSlide:
     async def save(self, save_as: bool = False) -> bool:
         path = self.path
         if path is None or save_as or path.suffix.lower() != ".sslide":
-            suggested = path.with_suffix(".sslide") if path else Path("Untitled.sslide")
-            if path is not None and path.suffix.lower() == ".bak":
-                suggested = path.with_suffix("")
-            value = await self.ask("Save deck", "File path (.sslide)", ("Save", "Cancel"), path=str(suggested))
-            if value is None:
+            others = (deck.path for deck in self.decks if deck is not self.deck)
+            path = await self.dialogs.save_path("deck", ".sslide", path, others)
+            if path is None:
                 return False
-            if not value.strip():
-                raise ValueError("Enter a file path to save the deck.")
-            path = Path(value).expanduser()
-            if not path.suffix:
-                path = path.with_suffix(".sslide")
-            if path.suffix.lower() != ".sslide":
-                raise ValueError("Save the deck with a .sslide extension.")
-            path = path.resolve()
-            if any(deck is not self.deck and deck.path == path for deck in self.decks):
-                raise ValueError("That path is open in another deck.")
-            if path.exists() and path != self.path:
-                if await self.ask("Replace file", f"Replace {path.name}?", ("Replace", "Cancel")) != "Replace":
-                    return False
         self.deck.path = save_deck(path, self.slides)
         self.deck.saved = self.slides.copy()
         self.recovery.clear(self.deck.recovery, keep=self.path)
@@ -614,9 +612,8 @@ class SuperSlide:
                 self.recovery.clear(deck.recovery, include_original=False)
 
     async def recover(self):
-        exclude = {self.recovery.path(deck.recovery) for deck in self.decks}
-        exclude.update(deck.recovery.original for deck in self.decks if deck.recovery.original is not None)
-        path = await self.dialogs.choose("Recover autosave", self.recovery.entries(exclude))
+        choices = self.recovery.entries(active=(deck.recovery for deck in self.decks))
+        path = await self.dialogs.choose("Recover autosave", choices)
         if path is not None:
             deck = Deck(load_deck(path))
             deck.saved = None
@@ -627,7 +624,7 @@ class SuperSlide:
     def run(self, present: bool = False):
         def ready():
             self.app.create_background_task(self.recovery.run(self.autosave_once, self.report))
-            if self.recovery.entries(set()):
+            if self.recovery.entries():
                 self.report("Recovery snapshots available in File > Recover autosave.")
             if present:
                 self.present()
@@ -640,13 +637,14 @@ class SuperSlide:
 
     def match(self) -> tuple[int, bool, Match[str]] | None:
         pattern = literal_pattern(*self.search)
-        fields = [(index, is_title, slide.title if is_title else slide.body)
-                  for index, slide in enumerate(self.slides) for is_title in (True, False)]
         is_title = self.app.layout.has_focus(self.title)
         start = self.index*2 + (0 if is_title else 1)
         cursor = (self.title if is_title else self.body).buffer.cursor_position
-        order = fields[start:] + fields[:start+1]
-        for n, (index, is_title, text) in enumerate(order):
+        field_count = len(self.slides)*2
+        for n in range(field_count+1):
+            index, field = divmod((start+n) % field_count, 2)
+            is_title = field == 0
+            text = self.slides[index].title if is_title else self.slides[index].body
             match = pattern.search(text, cursor if n == 0 else 0)
             if match:
                 return index, is_title, match
@@ -691,13 +689,13 @@ class SuperSlide:
             for slide in self.slides:
                 title, titles = pattern.subn(lambda _: value.replace("\n", " "), slide.title)
                 body, bodies = pattern.subn(lambda _: value, slide.body)
-                slides.append(replace(slide, title=title, body=body))
+                slides.append(replace(slide, title=title, body=body) if titles or bodies else slide)
                 count += titles + bodies
             if slides != self.slides:
                 self.checkpoint()
                 self.deck.slides = slides
                 self.load_fields()
-            self.message = f"Replaced {count} occurrences"
+            self.message = replacement_message(count)
             return
         result = self.match()
         if not result:
@@ -797,7 +795,7 @@ class SuperSlide:
         presenting = Condition(lambda: self.presenting and self.app.layout.has_focus(self.preview))
         modal = Condition(lambda: self.dialogs.cancel is not None)
         title_focused = Condition(lambda: self.app.layout.has_focus(self.title))
-        self.menus.add_bindings(keys)
+        self.menus.add_bindings(keys, shortcut_groups=("File", "Edit", "Search", "Insert", "Format", "Help"))
         keys.add("escape", "p", filter=editing | presenting)(lambda event: self.true_render())
         self.raster.add_bindings(keys, editing)
 
@@ -806,38 +804,11 @@ class SuperSlide:
             def invoke(event):
                 action()
 
-        bind_file_shortcuts(keys, editing, new=lambda: self.start(self.new_deck), open=lambda: self.start(self.open_deck),
-                            save=lambda: self.start(self.save), save_as=lambda: self.start(lambda: self.save(save_as=True)),
-                            close=lambda: self.start(self.close_deck), quit=lambda: self.start(self.quit))
-        for key, operation in (("f1", self.help), ("f2", self.new_deck), ("c-f", self.find),
-                               ("f8", self.replace_text), ("c-g", self.go_to)):
-            bind(key, lambda fn=operation: self.start(fn))
-        for key, action in (("f6", lambda: self.add_slide(duplicate=True)),
-                            ("f5", self.present), ("c-p", self.preview_deck), ("c-up", lambda: self.select_slide(self.index-1)),
-                            ("c-down", lambda: self.select_slide(self.index+1)), ("f3", self.find_next),
-                            ("c-b", lambda: self.toggle_style("bold")), ("c-u", lambda: self.toggle_style("underline")),
-                            ("c-z", lambda: self.history(False)), ("c-y", lambda: self.history(True))):
-            bind(key, action)
-
-        @keys.add("escape", "n", filter=editing)
-        def add_slide(event):
-            self.add_slide()
-
-        @keys.add("escape", "d", filter=editing)
-        def delete_slide(event):
-            self.start(self.delete_slide)
-
-        @keys.add("escape", "i", filter=editing)
-        def italic(event):
-            self.toggle_style("italic")
-
-        @keys.add("escape", "up", filter=editing)
-        def move_up(event):
-            self.move_slide(-1)
-
-        @keys.add("escape", "down", filter=editing)
-        def move_down(event):
-            self.move_slide(1)
+        bind("f2", lambda: self.start(self.new_deck))
+        bind("f5", self.present)
+        bind("c-up", lambda: self.select_slide(self.index-1))
+        bind("c-down", lambda: self.select_slide(self.index+1))
+        bind("c-_", lambda: self.history(False))
 
         @keys.add("tab", filter=editing)
         @keys.add("s-tab", filter=editing)
@@ -850,21 +821,9 @@ class SuperSlide:
             if self.dialogs.cancel:
                 self.dialogs.cancel()
 
-        @keys.add("c-a", filter=editing | modal)
+        @keys.add("c-a", filter=modal)
         def select_all(event):
             select_buffer_text(event.current_buffer)
-
-        @keys.add("c-c", filter=editing)
-        def copy(event):
-            copy_buffer_text(event.app, event.current_buffer)
-
-        @keys.add("c-x", filter=editing)
-        def cut(event):
-            copy_buffer_text(event.app, event.current_buffer, cut=True)
-
-        @keys.add("c-v", filter=editing)
-        def paste(event):
-            self.paste_text()
 
         @keys.add("escape", filter=presenting)
         @keys.add("f5", filter=presenting)

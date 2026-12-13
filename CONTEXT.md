@@ -8,12 +8,18 @@ SuperWrite's dropdown menu was the basis for all three editors. `terminal_ui.py`
 
 Ctrl+N/O/S, F4, F7, and Ctrl+Q mean New, Open, Save, Save As, Close, and Exit in all three editors. Shared editing shortcuts cover undo/redo, clipboard, find/replace/go-to, bold/italic/underline, Help, and trueRender. SuperSlide moved slide creation and deletion to Alt+N and Alt+D so Ctrl+N and F7 apply to decks. F2 still opens a new deck as an alias. F5 remains Present in SuperSlide and Check spelling in SuperWrite and SuperSheet. Presentation mode uses its own navigation and omits editor menus.
 
-`SuiteDialogs` provides shared form behavior for SuperSheet and SuperSlide. SuperWrite has dialog features of its own, including the font picker and document/object focus restoration. `SuiteLayout` keeps the focus history free of stale windows. `true_render.py` supplies the inline split/full preview and modal snapshot. Keep the formula grid, slide outline, and document canvas distinct while sharing the surrounding UI.
+`SuiteDialogs` provides shared form behavior for SuperSheet and SuperSlide. SuperWrite has dialog features of its own, including the font picker and document/object focus restoration. `SuiteMenu.add_bindings` registers shortcuts directly from the specified menu groups. Keep mode-specific bindings with their editors. Prompt_toolkit checks the active modal area when dispatching mouse events. Stripping the underlying menu's handlers while drawing a dialog previously lost clicks just after dismissal. `SuiteLayout` prunes stale focus history. `true_render.py` supplies the inline split/full preview and modal snapshot.
 
 ## Documents and images
 
 The native formats are `.twp`, `.ssheet`, and `.sslide`. `suite_files.py` handles atomic writes and recovery helpers. Full-screen editing state, undo history, and recovery are separate from exports. `superwrite/objects.py` owns image import and color ASCII rendering. SuperSheet attaches images to cells while retaining their values and formula behavior. SuperSlide displays its image below the text in the editor and presentation. Native files embed image data, trueRender paints bitmaps, and HTML exports keep the ASCII art. Older decks with images and without explicit dimensions still load.
 
+## Editing and recovery
+
+Each open document owns an independent `Recovery` in `suite_files.py`. Recovery entries are discovered by their source metadata, so existing SuperWrite snapshots with hashed filenames still work. Saving a recovered copy must protect the destination from cleanup. The editors own bounded undo histories. SuperSlide clears duplicate text-buffer history and tracks each field's pre-edit caret. Keep references to loaded sheets and decks in their tabs so closing them can release memory.
+
+SuperWrite bulk replacement copies spans in one pass and remaps bookmarks and object anchors. SuperSheet sorts only occupied cells within the requested range, including formatting and images. `tests/test_fuzz.py` uses fixed seeds and reference implementations to check these optimizations, rich editing, rendering, and native file validation.
+
 ## Verification
 
-Run the unit and integration suite with `python -m unittest discover -s tests`. Editor integration tests exercise the prompt_toolkit input and render path with pipe input and dummy output. For layout or interaction changes, also check the rendered terminal with both pointer and keyboard. This workspace copy omits `texteditor_cmdline.py`, a legacy SuperWrite entry point referenced by one integration test and pyright's include list.
+Activate the environment containing the development dependencies before running `python -m unittest discover -s tests` and `python -m pyright`. Pyright uses the active interpreter. Use the same interpreter for Pylance. Editor tests exercise prompt_toolkit with pipe input and dummy output. Check the rendered terminal with both pointer and keyboard for interaction changes.

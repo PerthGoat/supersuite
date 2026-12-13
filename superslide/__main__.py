@@ -32,10 +32,11 @@ def main() -> int:
             return 1
         from .app import SuperSlide
 
-        decks = [Deck(load_deck(path), path) for path in paths]
-        first = decks[0] if decks else Deck(demo_deck() if args.demo else [])
-        editor = SuperSlide(first.slides, first.path, config_dir=args.config_dir)
-        editor.decks.extend(decks[1:])
+        if paths:
+            editor = SuperSlide(load_deck(paths[0]), paths[0], config_dir=args.config_dir)
+            editor.decks.extend(Deck(load_deck(path), path) for path in paths[1:])
+        else:
+            editor = SuperSlide(demo_deck() if args.demo else None, config_dir=args.config_dir)
         editor.run(present=args.present)
     except (ImportError, OSError, ValueError, RecursionError) as exc:
         print(f"SuperSlide: {exc}", file=sys.stderr)

@@ -101,13 +101,6 @@ def menu_item(label: str, action: Callable[[], None], shortcut: str = "") -> Men
     return MenuItem(label, handler=action, shortcut=keys or None)
 
 
-def bind_file_shortcuts(keys: KeyBindings, available: Filter, **actions: Callable[[], object]):
-    for name, action in actions.items():
-        def invoke(event, operation=action):
-            operation()
-        keys.add(FILE_SHORTCUTS[name], filter=available)(invoke)
-
-
 def select_buffer_text(buffer: Buffer):
     if buffer.text:
         buffer.cursor_position = len(buffer.text)
@@ -126,6 +119,12 @@ def replace_buffer_selection(buffer: Buffer, text: str):
     buffer.set_document(Document(buffer.text[:start] + text + buffer.text[end:], start + len(text)))
 
 
+def form_buttons(options: Iterable[str], finish: Callable[[str], None]) -> list[Button]:
+    # Leave room for both delimiters, even for labels like "Replace next".
+    return [Button(label, width=max(12, get_cwidth(label)+4), handler=lambda name=label: finish(name))
+            for label in options]
+
+
 class SuiteMenu(MenuContainer):
     """The editor menu bar, with common keyboard and pointer behavior."""
 
@@ -133,14 +132,19 @@ class SuiteMenu(MenuContainer):
         self.can_open = can_open
         super().__init__(body=body, menu_items=[MenuItem(name, children=groups[name]) for name in MENU_KEYS if name in groups])
 
-    def _get_menu_fragments(self) -> StyleAndTextTuples:
-        fragments = super()._get_menu_fragments()
-        if not self.can_open() and not get_app().layout.has_focus(self.window):
-            # Keep the bar visible when a dialog owns focus, with its mouse handlers inactive.
-            return [(fragment[0], fragment[1]) for fragment in fragments]
-        return fragments
+    def bind_shortcuts(self, keys: KeyBindings, groups: tuple[str, ...], available: Filter):
+        """Keep the displayed shortcuts and handlers in sync within each editing mode."""
+        for group in self.menu_items:
+            if group.text not in groups:
+                continue
+            for item in group.children:
+                if item.shortcut and item.handler:
+                    def invoke(event, action=item.handler):
+                        action()
+                    keys.add(*item.shortcut, filter=available)(invoke)
 
-    def add_bindings(self, keys: KeyBindings):
+    def add_bindings(self, keys: KeyBindings, *, shortcut_groups: tuple[str, ...] = ("File",)):
+        self.bind_shortcuts(keys, shortcut_groups, self.can_open)
         focused = Condition(lambda: get_app().layout.has_focus(self.window))
 
         @keys.add("f10", filter=self.can_open | focused)
@@ -173,6 +177,31 @@ class SuiteDialogs:
         self.app = app
         self.root = root
         self.cancel: Callable[[], None] | None = None
+
+    async def save_path(self, kind: str, extension: str, source: Path | None,
+                        open_paths: Iterable[Path | None]) -> Path | None:
+        suggested = (source or Path("Untitled")).with_suffix(extension)
+        if source and source.name.lower().endswith(extension + ".bak"):
+            suggested = source.with_suffix("")
+        result = await self.form(f"Save {kind}", f"File path ({extension})", ("Save", "Cancel"),
+                                 (("", str(suggested)),), paths=True)
+        if not result:
+            return None
+        value = result[1][0]
+        if not value.strip():
+            raise ValueError("Enter a file path.")
+        path = Path(value).expanduser()
+        if not path.suffix:
+            path = path.with_suffix(extension)
+        if path.suffix.lower() != extension:
+            raise ValueError(f"Save the {kind} with a {extension} extension.")
+        path = path.resolve()
+        if path in open_paths:
+            raise ValueError(f"That path is open in another {kind}.")
+        if path != source and path.exists():
+            if not await self.form("Replace file", f"Replace {path.name}?", ("Replace", "Cancel")):
+                return None
+        return path
 
     async def show(self, dialog: Dialog, result: asyncio.Future[T | None], focus=None, *, paths: bool = False) -> T | None:
         previous = self.app.layout.current_control
@@ -240,7 +269,7 @@ class SuiteDialogs:
             control.buffer.accept_handler = accept
             control.buffer.cursor_position = len(control.text)
         dialog = Dialog(title=title, body=HSplit(content, padding=1, key_bindings=keys), width=Dimension(preferred=68),
-                        buttons=[Button(option, handler=lambda name=option: finish(name)) for option in options])
+                        buttons=form_buttons(options, finish))
         return await self.show(dialog, result, controls[0] if controls else None, paths=paths)
 
     async def choose(self, title: str, choices: list[tuple[T, str]]) -> T | None:
@@ -296,6 +325,14 @@ class SuiteDialogs:
         image = EmbeddedImage(data, alt, width, height)
         image.validate()
         return image
+
+
+def replacement_message(count: int, cells: int | None = None) -> str:
+    message = f"Replaced {count} occurrence" + ("" if count == 1 else "s")
+    if cells is not None:
+        message += f" in {cells} cell" + ("" if cells == 1 else "s")
+    return message
+
 
 def literal_pattern(query: str, case: bool, whole: bool) -> re.Pattern[str]:
     pattern = re.escape(query)

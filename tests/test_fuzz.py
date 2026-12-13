@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 from prompt_toolkit.input import DummyInput
 from prompt_toolkit.output import DummyOutput
@@ -13,16 +14,67 @@ from prompt_toolkit.utils import get_cwidth
 from supersheet.app import SuperSheet
 from supersheet.formulas import CellError, Formula, FormulaError, Scalar, cell_name
 from supersheet.grid import fit
-from supersheet.sheet import Cell, CellProperties, Sheet
+from supersheet.sheet import Cell, CellProperties, Sheet, load_sheet
 from superslide.deck import Slide, load_deck, save_deck
 from superslide.presentation import wrap_cells
 from superwrite.formats import load_document
 from superwrite.model import Paragraph, RichDocument, TextStyle
 from superwrite.objects import BORDERS, FLOWS, PALETTE, RASTER_COLUMNS, DocumentObject, compose, nearest_color
-from terminal_ui import clip_cells
+from terminal_ui import clip_cells, literal_pattern
 
 
 class SeededFuzzTests(unittest.TestCase):
+    def test_bulk_replacement_matches_reverse_edits_in_rich_documents(self):
+        rng = random.Random(41237)
+        for case in range(300):
+            text = "".join(rng.choices("abAB   é漢\n\t", k=rng.randrange(1, 150)))
+            start = rng.randrange(len(text))
+            query = text[start:start+rng.randint(1, 4)]
+            replacement = rng.choice(("", "ab", "x\n", "\r\nZ", "漢\\1", query))
+            case_sensitive, whole = rng.choice((True, False)), rng.choice((True, False))
+            doc = RichDocument(text)
+            doc.styles = [TextStyle(bold=bool(i % 2), size=10+i%20) for i in range(len(text))]
+            doc.paragraphs = [Paragraph(indent=i%20) for i in range(len(doc.paragraphs))]
+            doc.bookmarks = {str(i): i for i in range(len(text)+1)}
+            doc.objects = [DocumentObject(anchor=i) for i in (0, start, start+len(query), len(text))]
+            doc.cursor = start
+            expected = doc.clone()
+            matches = list(literal_pattern(query, case_sensitive, whole).finditer(text))
+            for match in reversed(matches):
+                expected.replace(*match.span(), replacement, record=False)
+            before = doc.state()
+            with self.subTest(case=case, query=query, replacement=replacement):
+                self.assertEqual(doc.replace_all(query, replacement, case_sensitive, whole), len(matches))
+                self.assertEqual((doc.state(), doc.cursor), (expected.state(), expected.cursor))
+                self.assertEqual(doc.undo(), bool(matches))
+                self.assertEqual((doc.state(), doc.cursor), (before, start))
+                self.assertFalse(doc.undo())
+
+    def test_mutated_native_sheet_and_slide_data_is_rejected(self):
+        rng = random.Random(51144)
+        with tempfile.TemporaryDirectory() as directory:
+            sheet_path = Path(directory) / "mutated.ssheet"
+            slide_path = Path(directory) / "mutated.sslide"
+            for case in range(100):
+                invalid = rng.choice(({}, [], None, 42, False, 1.5))
+                field = rng.choice(("cells", "properties", "images"))
+                sheet = {"format": "supersheet", "version": 3, "cells": {}}
+                if field == "cells":
+                    sheet[field] = {"A1": invalid}
+                elif field == "properties":
+                    sheet[field] = {"A1": {"note": invalid}}
+                else:
+                    sheet[field] = {"A1": {"data": invalid, "width": 5, "height": 3, "alt": ""}}
+                sheet_path.write_text(json.dumps(sheet), encoding="utf-8")
+                with self.subTest(case=case, field=field), self.assertRaises(ValueError):
+                    load_sheet(sheet_path)
+                field = rng.choice(("title", "body", "image", "image_alt", "notes"))
+                slide = {"title": "T", "body": "B", field: invalid}
+                deck = {"format": "superslide", "version": 3, "slides": [slide]}
+                slide_path.write_text(json.dumps(deck), encoding="utf-8")
+                with self.subTest(case=case, field=field), self.assertRaises(ValueError):
+                    load_deck(slide_path)
+
     def test_palette_matching_matches_exhaustive_search(self):
         rng = random.Random(7239)
         for rgb in [(value, value, value) for value in range(256)] + [
@@ -289,3 +341,37 @@ class SeededFuzzTests(unittest.TestCase):
                     path.write_text(json.dumps(data), encoding="utf-8")
                     with self.assertRaises(ValueError):
                         load_document(path)
+
+
+class SparseSortFuzzTests(unittest.IsolatedAsyncioTestCase):
+    async def test_sort_matches_dense_permutation_and_undo(self):
+        rng = random.Random(672)
+        with tempfile.TemporaryDirectory() as folder:
+            editor = SuperSheet(config_dir=Path(folder), input=DummyInput(), output=DummyOutput())
+            for case in range(80):
+                height, width = rng.randint(2, 25), rng.randint(1, 12)
+                data = {(rng.randrange(height+2), rng.randrange(width+2)):
+                        Cell(str(rng.randrange(6)), CellProperties(note="note"))
+                        for _ in range(height*2)}
+                data[1, 1] = Cell("", CellProperties(italic=True))
+                sheet = Sheet()
+                sheet.edit_data(data, (0, 0))
+                editor.replace_sheet(sheet)
+                editor.select((height, width))
+                editor.select((1, 1), extend=True)
+                descending = rng.choice((False, True))
+                editor.dialogs.choose = AsyncMock(return_value="desc" if descending else "asc")
+                expected = dict(data)
+                order = sorted(range(1, height+1), key=lambda row: (
+                    not sheet.raw((row, 1)), int(sheet.raw((row, 1)) or 0)*(-1 if descending else 1)))
+                for target, source in enumerate(order, 1):
+                    for col in range(1, width+1):
+                        expected[target, col] = sheet.cell((source, col))
+                before = sheet.snapshot()
+                await editor.sort_rows()
+                with self.subTest(case=case):
+                    self.assertEqual({addr: sheet.cell(addr) for addr in sheet.occupied()},
+                                     {addr: cell for addr, cell in expected.items() if cell != Cell()})
+                    if before != sheet.snapshot():
+                        self.assertEqual(sheet.undo(), (1, 1))
+                        self.assertEqual(sheet.snapshot(), before)

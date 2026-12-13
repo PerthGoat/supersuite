@@ -26,15 +26,15 @@ from prompt_toolkit.widgets import TextArea
 
 from suite_files import Recovery, RecoveryStore
 from terminal_ui import (FILE_SHORTCUTS, MENU_ACCELERATORS, MENU_HELP, SPECIAL_CHARACTERS, TEXT_CASES, SuiteDialogs,
-                         SuiteLayout, SuiteMenu, action_text, bind_file_shortcuts, check_spelling, clip_cells,
+                         SuiteLayout, SuiteMenu, action_text, check_spelling, clip_cells,
                          copy_buffer_text, create_terminal_output, editor_tabs, editor_theme, editor_title,
                          literal_pattern, menu_item, refresh_terminal_background, replace_buffer_selection,
-                         search_form, select_buffer_text, title_line)
+                         replacement_message, search_form, select_buffer_text, title_line)
 from true_render import InlineRender, Scene, open_view
 
 from .formulas import COLUMNS, ROWS, Address, CellError, FormulaError, cell_name, parse_address
 from .grid import Grid, value_text, visible_text
-from .sheet import NUMBER_FORMATS, Cell, Sheet, load_sheet, normalized
+from .sheet import EMPTY_CELL, NUMBER_FORMATS, Cell, Sheet, load_sheet, normalized
 
 THEME = editor_theme({
     "address": "bg:#9debdc #0d3338 bold",
@@ -289,27 +289,10 @@ class SuperSheet:
     async def save(self, save_as: bool = False) -> bool:
         path = self.sheet.path
         if path is None or save_as:
-            source = self.sheet.source
-            suggested = source.with_suffix(".ssheet") if source else Path("Untitled.ssheet")
-            if source is not None and source.suffix.lower() == ".bak":
-                suggested = source.with_suffix("")
-            default = str(suggested)
-            value = await self.ask("Save sheet", "File path (.ssheet)", ("Save", "Cancel"), value=default, path=True)
-            if value is None:
+            others = (tab.sheet.path for tab in self.tabs if tab.sheet is not self.sheet)
+            path = await self.dialogs.save_path("sheet", ".ssheet", self.sheet.source, others)
+            if path is None:
                 return False
-            if not value.strip():
-                raise ValueError("Enter a file path.")
-            path = Path(value).expanduser()
-            if not path.suffix:
-                path = path.with_suffix(".ssheet")
-            if path.suffix.lower() != ".ssheet":
-                raise ValueError("Save the sheet with a .ssheet extension.")
-            path = path.resolve()
-            if any(tab.sheet is not self.sheet and tab.sheet.path == path for tab in self.tabs):
-                raise ValueError("That path is open in another sheet.")
-            if path.exists() and path != self.sheet.path:
-                if await self.ask("Replace file", f"Replace {path.name}?", ("Replace", "Cancel")) != "Replace":
-                    return False
         self.message = f"Saved {self.sheet.save(path).name}"
         self.recovery.clear(self.tabs[self.active].recovery, keep=self.sheet.path)
         return True
@@ -436,9 +419,8 @@ class SuperSheet:
                 self.recovery.clear(tab.recovery, include_original=False)
 
     async def recover(self):
-        exclude = {self.recovery.path(tab.recovery) for tab in self.tabs}
-        exclude.update(tab.recovery.original for tab in self.tabs if tab.recovery.original is not None)
-        path = await self.dialogs.choose("Recover autosave", self.recovery.entries(exclude))
+        choices = self.recovery.entries(active=(tab.recovery for tab in self.tabs))
+        path = await self.dialogs.choose("Recover autosave", choices)
         if path is not None:
             sheet = load_sheet(path)
             sheet.source = sheet.path = sheet.saved = None
@@ -448,7 +430,7 @@ class SuperSheet:
     def run(self):
         def ready():
             self.app.create_background_task(self.recovery.run(self.autosave_once, self.report))
-            if self.recovery.entries(set()):
+            if self.recovery.entries():
                 self.report("Recovery snapshots available in File > Recover autosave.")
 
         self.app.run(pre_run=ready)
@@ -573,7 +555,7 @@ class SuperSheet:
                     changed[address] = value
                     count += matches
             self.sheet.edit_cells(changed, self.grid.cursor)
-            self.message = f"Replaced {count} occurrences in {len(changed)} cells"
+            self.message = replacement_message(count, len(changed))
             return
         result = self.match()
         if result is None:
@@ -589,7 +571,7 @@ class SuperSheet:
             self.message = f"Replaced one occurrence in {cell_name(address)}"
 
     async def sort_rows(self):
-        top, left, bottom, right = self.grid.bounds
+        top, _, bottom, _ = self.grid.bounds
         if top == bottom:
             raise ValueError("Select a range spanning at least two rows.")
         pivot = self.grid.cursor[1]
@@ -604,8 +586,12 @@ class SuperSheet:
         descending = order == "desc"
         ordered = (sorted(numbers, key=lambda row: cast(float, keys[row]), reverse=descending)
                    + sorted(text, key=lambda row: cast(str, keys[row]).casefold(), reverse=descending) + other)
-        edits = {(target, column): self.sheet.cell((source, column))
-                 for target, source in enumerate(ordered, top) if target != source for column in range(left, right+1)}
+        # Move only populated cells, including cells with just a note, style or image.
+        # Clearing the old positions first also handles rows sorted into empty space.
+        destinations = {source: target for target, source in enumerate(ordered, top) if source != target}
+        moved = [(row, col) for row, col in self.sheet.occupied_in(self.grid.bounds) if row in destinations]
+        edits = dict.fromkeys(moved, EMPTY_CELL)
+        edits.update({(destinations[row], col): self.sheet.cell((row, col)) for row, col in moved})
         self.sheet.edit_data(edits, self.grid.cursor)
         self.message = f"Sorted {len(ordered)} rows"
 
@@ -763,23 +749,15 @@ class SuperSheet:
         idle = Condition(lambda: not self.editing and not self.busy and self.app.layout.has_focus(self.grid))
         editing = Condition(lambda: self.editing and not self.busy and self.app.layout.has_focus(self.field))
         modal = Condition(lambda: self.dialogs.cancel is not None)
-        self.menus.add_bindings(keys)
+        self.menus.add_bindings(keys, shortcut_groups=("File", "Help", "Tools"))
+        self.menus.bind_shortcuts(keys, ("Edit", "Search", "Format"), idle)
         keys.add("escape", "p", filter=idle | editing)(lambda event: self.true_render())
         self.raster.add_bindings(keys, idle | editing)
 
-        @keys.add("c-p", filter=idle | editing)
-        def preview(event):
-            self.preview()
-
-        bind_file_shortcuts(keys, idle | editing, new=lambda: self.start(self.new_sheet),
-                            open=lambda: self.start(self.open_sheet), save=lambda: self.start(self.save),
-                            save_as=lambda: self.start(lambda: self.save(save_as=True)),
-                            close=lambda: self.start(self.close_sheet), quit=lambda: self.start(self.quit))
-        for key, command in (("c-g", self.go_to), ("f1", self.help), ("c-f", self.find),
-                             ("f8", self.replace_text), ("f5", self.spelling)):
+        for key, command in (("c-g", self.go_to), ("c-f", self.find), ("f8", self.replace_text)):
             def launch(event, action=command):
                 self.start(action)
-            keys.add(key, filter=idle | editing)(launch)
+            keys.add(key, filter=editing)(launch)
 
         for key, rows, columns in (
             ("up", -1, 0), ("down", 1, 0), ("left", 0, -1), ("right", 0, 1),
@@ -805,10 +783,6 @@ class SuperSheet:
         def first_column(event):
             self.select((self.grid.cursor[0], 0))
 
-        @keys.add("f2", filter=idle)
-        def edit(event):
-            self.begin_edit()
-
         @keys.add(Keys.Any, filter=idle)
         def type_text(event):
             if event.data.isprintable():
@@ -818,50 +792,21 @@ class SuperSheet:
         def paste_terminal(event):
             self.paste_terminal(event.data)
 
-        @keys.add("c-a", filter=idle | editing)
-        def select_grid(event):
-            self.select_all()
-
-        @keys.add("c-c", filter=idle | editing)
+        @keys.add("c-c", filter=editing)
         def copy(event):
             self.copy()
 
-        @keys.add("c-x", filter=idle | editing)
+        @keys.add("c-x", filter=editing)
         def cut(event):
             self.copy(cut=True)
 
-        @keys.add("c-v", filter=idle | editing)
+        @keys.add("c-v", filter=editing)
         def paste(event):
             self.paste_clipboard()
 
-        @keys.add("c-b", filter=idle)
-        def bold(event):
-            self.toggle_style("bold")
-
-        @keys.add("c-u", filter=idle)
-        def underline(event):
-            self.toggle_style("underline")
-
-        @keys.add("escape", "i", filter=idle)
-        def italic(event):
-            self.toggle_style("italic")
-
-        @keys.add("f3", filter=idle)
-        def next_match(event):
-            self.find_next()
-
-        @keys.add("delete", filter=idle)
         @keys.add("backspace", filter=idle)
         def clear(event):
             self.clear()
-
-        @keys.add("c-z", filter=idle)
-        def undo(event):
-            self.history(False)
-
-        @keys.add("c-y", filter=idle)
-        def redo(event):
-            self.history(True)
 
         @keys.add("enter", filter=editing)
         def commit(event):
@@ -884,8 +829,8 @@ class SuperSheet:
         def cancel(event):
             self.finish_edit(False)
 
-        @keys.add("c-a", filter=modal)
-        def select_dialog_text(event):
+        @keys.add("c-a", filter=editing | modal)
+        def select_text(event):
             select_buffer_text(event.current_buffer)
 
         return keys

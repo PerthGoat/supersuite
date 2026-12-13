@@ -136,7 +136,11 @@ class FormatTests(unittest.TestCase):
         original = path.read_bytes()
         doc.replace(len(doc.text), len(doc.text), "!")
         save_document(doc, path)
-        self.assertEqual(Path(str(path)+".bak").read_bytes(), original)
+        backup = Path(str(path)+".bak")
+        self.assertEqual(backup.read_bytes(), original)
+        restored = load_document(backup)
+        self.assertTrue(restored.dirty)
+        self.assertEqual(restored.text, self.rich().text)
         self.assertEqual(load_document(path).text, doc.text)
 
     def test_export_formats_have_readable_unicode_and_tables(self):
@@ -486,6 +490,35 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
         await app.close()
         self.assertFalse(recovery.exists())
         self.assertEqual(load_document(path).text, "Original")
+
+    async def test_recovery_is_per_session_and_undo_clears_only_own_snapshot(self):
+        app = self.editor
+        path = save_document(app.doc, Path(self.tmp.name) / "shared.twp")
+        other = SuperWrite([load_document(path)], config_dir=self.tmp.name, input=self.pipe, output=DummyOutput())
+        app.insert("First")
+        other.insert("Second")
+        app.autosave_once()
+        other.autosave_once()
+        first = app.recovery_path(app.doc)
+        second = other.recovery_path(other.doc)
+        self.assertNotEqual(first, second)
+        self.assertEqual(load_document(first).text, "First")
+        app.undo()
+        app.autosave_once()
+        self.assertFalse(first.exists())
+        self.assertEqual(load_document(second).text, "Second")
+
+    async def test_recovery_cleanup_cannot_delete_a_saved_document(self):
+        app = self.editor
+        app.insert("Keep this")
+        app.autosave_once()
+        snapshot = app.recovery_path(app.doc)
+        app.form = AsyncMock(side_effect=[("OK", [str(snapshot)]), ("Replace", [])])
+        self.assertTrue(await app.save())
+        self.assertNotEqual(app.recovery_path(app.doc), snapshot)
+        app.autosave_once()
+        await app.close()
+        self.assertEqual(load_document(snapshot).text, "Keep this")
 
     async def test_table_math_and_sort_preserve_formats(self):
         app = self.editor

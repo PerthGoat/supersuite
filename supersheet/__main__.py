@@ -26,9 +26,8 @@ def main() -> int:
             return 1
         from .app import SheetTab, SuperSheet
 
-        sheets = [load_sheet(path) for path in paths]
-        editor = SuperSheet(sheets[0] if sheets else None, config_dir=args.config_dir)
-        editor.tabs.extend(SheetTab(sheet) for sheet in sheets[1:])
+        editor = SuperSheet(load_sheet(paths[0]) if paths else None, config_dir=args.config_dir)
+        editor.tabs.extend(SheetTab(load_sheet(path)) for path in paths[1:])
         editor.run()
     except (ImportError, OSError, ValueError, RecursionError) as exc:
         print(f"SuperSheet: {exc}", file=sys.stderr)

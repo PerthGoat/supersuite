@@ -20,7 +20,8 @@ def native_bytes(doc):
 def load_document(path):
     path = Path(path).expanduser().resolve()
     ext = path.suffix.lower()
-    if ext == ".twp":
+    backup = path.name.lower().endswith(".twp.bak")
+    if ext == ".twp" or backup:
         try:
             doc = RichDocument.from_dict(json.loads(path.read_text(encoding="utf-8-sig")))
         except (KeyError, TypeError, AttributeError, OverflowError) as exc:
@@ -32,7 +33,10 @@ def load_document(path):
     else:
         raise ValueError("Open supports .twp, .docx and UTF-8 .txt/.md. Legacy .wpd is not supported.")
     doc.path = path
-    doc.mark_saved()
+    if backup:
+        doc._saved = None
+    elif ext != ".twp":
+        doc.mark_saved()
     return doc
 
 
@@ -367,6 +371,8 @@ def read_docx(path):
     if texts:
         doc.styles, doc.paragraphs = styles[:-1], paragraphs
     doc.title, doc.author = source.core_properties.title or "", source.core_properties.author or ""
+    if not source.sections:
+        return doc
     section = source.sections[0]
     def units(length: Length | None, per_inch: int, default: int) -> int:
         return round(length.inches * per_inch) if length is not None else default

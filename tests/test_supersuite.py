@@ -1,15 +1,24 @@
 import asyncio
+import gc
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, call, patch
+from weakref import ref
 
 from prompt_toolkit.data_structures import Size
-from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.input import DummyInput, create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
+from suite_files import atomic_write
+from supersheet.__main__ import main as sheet_main
+from supersheet.app import SuperSheet
+from supersheet.sheet import Sheet
+from superslide.__main__ import main as slide_main
+from superslide.app import SuperSlide
+from superslide.deck import Slide, save_deck
 from supersuite.launcher import SuiteApp, create_menu, run_launcher
 from superwrite import default_config_dir
 from superwrite.formats import load_document, save_document
@@ -77,7 +86,65 @@ class LauncherTests(unittest.IsolatedAsyncioTestCase):
         ])
 
 
+class PersistenceTests(unittest.TestCase):
+    def test_command_line_releases_closed_startup_files_while_editor_runs(self):
+        def close_sheet(editor: SuperSheet):
+            original = ref(editor.sheet)
+            asyncio.run(editor.close_sheet())
+            gc.collect()
+            self.assertIsNone(original())
+
+        def close_deck(editor: SuperSlide, present: bool):
+            original = ref(editor.slides[0])
+            asyncio.run(editor.close_deck())
+            gc.collect()
+            self.assertIsNone(original())
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(sys.stdin, "isatty", return_value=True), \
+                patch.object(sys.stdout, "isatty", return_value=True):
+            folder = Path(directory)
+            sheet = Sheet().save(folder / "startup.ssheet")
+            deck = save_deck(folder / "startup.sslide", [Slide("First")])
+            with patch.object(sys, "argv", ["supersheet", str(sheet)]), patch.object(SuperSheet, "run", close_sheet), \
+                    patch("supersheet.app.SuperSheet", new=lambda *args, **kwargs: SuperSheet(
+                        *args, **kwargs, input=DummyInput(), output=DummyOutput())):
+                self.assertEqual(sheet_main(), 0)
+            with patch.object(sys, "argv", ["superslide", str(deck)]), patch.object(SuperSlide, "run", close_deck), \
+                    patch("superslide.app.SuperSlide", new=lambda *args, **kwargs: SuperSlide(
+                        *args, **kwargs, input=DummyInput(), output=DummyOutput())):
+                self.assertEqual(slide_main(), 0)
+
+    def test_interrupted_backup_preserves_both_files_and_cleans_up(self):
+        def fail_copy(source, destination):
+            Path(destination).write_bytes(b"partial")
+            raise OSError("disk full")
+
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            path = folder / "sample.twp"
+            backup = folder / "sample.twp.bak"
+            path.write_bytes(b"current")
+            backup.write_bytes(b"previous")
+            with patch("suite_files.shutil.copy2", side_effect=fail_copy), self.assertRaises(OSError):
+                atomic_write(path, b"next", backup=True)
+            self.assertEqual(path.read_bytes(), b"current")
+            self.assertEqual(backup.read_bytes(), b"previous")
+            self.assertEqual(set(folder.iterdir()), {path, backup})
+
+
 class SuperWriteEntryPointTests(unittest.TestCase):
+    def test_export_refuses_to_overwrite_any_input(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first = Path(directory) / "first.txt"
+            second = Path(directory) / "second.txt"
+            first.write_text("First", encoding="utf-8")
+            second.write_text("Second", encoding="utf-8")
+            result = subprocess.run([sys.executable, "-m", "superwrite", str(first), str(second), "--export", str(second)],
+                                    cwd=ROOT, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("different path", result.stderr)
+            self.assertEqual(second.read_text(encoding="utf-8"), "Second")
+
     def test_standalone_export_and_legacy_launcher(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "welcome.html"
