@@ -1,7 +1,8 @@
-"""Render the visible spreadsheet viewport and translate mouse clicks."""
+"""Render the spreadsheet viewport and handle mouse range selection."""
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Literal
 
 from prompt_toolkit.formatted_text import StyleAndTextTuples
 from prompt_toolkit.layout.controls import UIContent, UIControl
@@ -10,10 +11,21 @@ from prompt_toolkit.utils import get_cwidth
 
 from terminal_ui import clip_cells
 
-from .formulas import COLUMNS, ROWS, Address, CellError, column_name
+from .formulas import COLUMNS, ROWS, Address, Bounds, CellError, column_name
 from .sheet import DEFAULT_PROPERTIES, CellProperties, Sheet, Value
 
 GUTTER, COLUMN = 6, 16
+Axis = Literal["row", "column"]
+
+
+def selection_bounds(first: Address, last: Address, axis: Axis | None = None) -> Bounds:
+    top, bottom = sorted((first[0], last[0]))
+    left, right = sorted((first[1], last[1]))
+    if axis == "row":
+        left, right = 0, COLUMNS-1
+    if axis == "column":
+        top, bottom = 0, ROWS-1
+    return top, left, bottom, right
 
 
 def visible_text(text: str) -> str:
@@ -41,13 +53,17 @@ def fit(text: str, width: int, *, right: bool = False) -> str:
 
 
 class Grid(UIControl):
-    def __init__(self, sheet: Callable[[], Sheet], select: Callable[[Address, bool], None],
+    def __init__(self, sheet: Callable[[], Sheet], select: Callable[[Address, Address, Axis | None, bool], None],
                  move: Callable[[int, int], None]):
         self.sheet = sheet
         self.select = select
         self.move = move
         self.cursor: Address = (0, 0)
         self.anchor: Address | None = None
+        self.axis: Axis | None = None
+        self.reference: Bounds | None = None
+        self.drag_start: tuple[Address, Axis | None] | None = None
+        self.drag_bounds: Bounds | None = None
         self.top = self.left = 0
         self.height = self.columns = 1
         self.column_width = COLUMN
@@ -58,14 +74,11 @@ class Grid(UIControl):
         return True
 
     @property
-    def bounds(self) -> tuple[int, int, int, int]:
-        row, column = self.cursor
-        anchor_row, anchor_column = self.anchor or self.cursor
-        return min(row, anchor_row), min(column, anchor_column), max(row, anchor_row), max(column, anchor_column)
+    def bounds(self) -> Bounds:
+        return selection_bounds(self.anchor or self.cursor, self.cursor, self.axis)
 
-    def contains(self, address: Address) -> bool:
-        top, left, bottom, right = self.bounds
-        return top <= address[0] <= bottom and left <= address[1] <= right
+    def clear_drag(self):
+        self.drag_start = self.drag_bounds = None
 
     def create_content(self, width: int, height: int) -> UIContent:
         self.height = max(1, height-1)
@@ -107,20 +120,25 @@ class Grid(UIControl):
         selected_row, selected_column = self.cursor
         header = y == 0
         row, image_line = (-1, 0) if header else self.visible_rows[y-1]
-        heading = "class:grid-axis-active" if not header and row == selected_row else "class:grid-axis"
+        top, left, bottom, right = self.drag_bounds or self.reference or self.bounds
+        row_selected = top <= row <= bottom
+        row_header_selected = row == selected_row or (row_selected and (top, bottom) != (0, ROWS-1))
+        heading = "class:grid-axis-active" if row_header_selected else "class:grid-axis"
         axis = "  #   " if header else f"{row+1:>5} " if image_line == 0 else " " * GUTTER
         line: StyleAndTextTuples = [(heading, axis)]
         sheet = self.sheet()
         for column in range(self.left, min(self.left+self.columns, COLUMNS)):
+            column_selected = left <= column <= right
             if header:
-                style = "class:grid-axis-active" if column == selected_column else "class:grid-axis"
+                column_header_selected = column == selected_column or (column_selected and (left, right) != (0, COLUMNS-1))
+                style = "class:grid-axis-active" if column_header_selected else "class:grid-axis"
                 label = column_name(column).center(self.column_width-1)
             else:
                 address = row, column
                 style = "class:grid-even" if row % 2 == 0 else "class:grid-odd"
                 if address == self.cursor:
                     style = "class:grid-active"
-                elif self.contains(address):
+                elif row_selected and column_selected:
                     style = "class:grid-selected"
                 image = sheet.images.get(address)
                 if image_line:
@@ -134,7 +152,7 @@ class Grid(UIControl):
                 else:
                     value = sheet.value(address)
                     props = sheet.properties.get(address, DEFAULT_PROPERTIES)
-                    if isinstance(value, CellError) and not self.contains(address):
+                    if isinstance(value, CellError) and not (row_selected and column_selected or address == self.cursor):
                         style += " class:grid-error"
                     style += " " + props.style()
                     display = "[Image]" if value is None and image is not None else value_text(value, props)
@@ -144,27 +162,48 @@ class Grid(UIControl):
         self.rendered[y] = line
         return line
 
+    def hit(self, x: int, y: int) -> tuple[Address, Axis | None] | None:
+        if not 0 <= y <= len(self.visible_rows):
+            return None
+        # prompt_toolkit reports character offsets. Wide glyphs occupy two cells.
+        text = "".join(fragment[1] for fragment in self.get_line(y))
+        screen_x = get_cwidth(text[:x])
+        if screen_x < GUTTER:
+            return ((self.visible_rows[y-1][0], self.cursor[1]), "row") if y else None
+        column = self.left + (screen_x-GUTTER)//self.column_width
+        if column >= min(COLUMNS, self.left+self.columns):
+            return None
+        return ((self.visible_rows[y-1][0], column), None) if y else ((self.cursor[0], column), "column")
+
     def mouse_handler(self, mouse_event: MouseEvent):
-        event_type = mouse_event.event_type
-        if event_type == MouseEventType.SCROLL_UP:
-            self.move(-3, 0)
-        elif event_type == MouseEventType.SCROLL_DOWN:
-            self.move(3, 0)
-        elif event_type == MouseEventType.MOUSE_UP and 0 < mouse_event.position.y <= len(self.visible_rows):
-            x, y = mouse_event.position.x, mouse_event.position.y
-            row, _ = self.visible_rows[y-1]
-            # prompt_toolkit reports character offsets. Wide glyphs occupy two cells.
-            text = "".join(fragment[1] for fragment in self.get_line(y))
-            screen_x = get_cwidth(text[:x])
-            if screen_x < GUTTER:
-                return NotImplemented
-            column = self.left + (screen_x-GUTTER)//self.column_width
-            if row >= ROWS or column >= min(COLUMNS, self.left+self.columns):
-                return NotImplemented
-            if mouse_event.button in (MouseButton.LEFT, MouseButton.NONE):
-                self.select((row, column), MouseModifier.SHIFT in mouse_event.modifiers)
-            else:
-                return NotImplemented
-        else:
+        kind, button = mouse_event.event_type, mouse_event.button
+        if kind in (MouseEventType.SCROLL_UP, MouseEventType.SCROLL_DOWN):
+            self.clear_drag()
+            self.move(-3 if kind == MouseEventType.SCROLL_UP else 3, 0)
+            return None
+        if kind == MouseEventType.MOUSE_MOVE and button != MouseButton.LEFT and self.drag_start:
+            self.clear_drag()
+            return None
+        if button != MouseButton.LEFT and not (kind == MouseEventType.MOUSE_UP and button == MouseButton.NONE):
             return NotImplemented
-        return None
+        target = self.hit(*mouse_event.position)
+        if kind == MouseEventType.MOUSE_DOWN:
+            self.clear_drag()
+            self.drag_start = target
+            return None
+        if kind == MouseEventType.MOUSE_MOVE and self.drag_start:
+            first, axis = self.drag_start
+            if target is not None and target[1] in (None, axis):
+                self.drag_bounds = selection_bounds(first, target[0], axis)
+            return None
+        if kind == MouseEventType.MOUSE_UP:
+            start = self.drag_start or target
+            self.clear_drag()
+            if start is not None and target is not None:
+                first, axis = start
+                last, end_axis = target
+                if end_axis in (None, axis):
+                    extend = MouseModifier.SHIFT in mouse_event.modifiers
+                    self.select(first, last, axis, extend)
+            return None
+        return NotImplemented

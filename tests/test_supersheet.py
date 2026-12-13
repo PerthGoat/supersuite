@@ -12,7 +12,7 @@ from prompt_toolkit.output import DummyOutput
 
 from supersheet.app import SuperSheet
 from supersheet.formulas import CellError, cell_name, parse_address
-from supersheet.grid import Grid
+from supersheet.grid import GUTTER, Grid
 from supersheet.sheet import Cell, CellProperties, Sheet, load_sheet
 from supersuite.launcher import APPS
 from superwrite.objects import DocumentObject, EmbeddedImage, import_image, object_cells
@@ -53,6 +53,17 @@ class SheetTests(unittest.TestCase):
                           CellError.NUMBER, "001", 0.0])
         sheet.edit((0, 1), "7")
         self.assertEqual(sheet.value((0, 0)), 7.0)
+
+    def test_whole_row_and_column_ranges_use_sheet_limits(self):
+        sheet = Sheet({(0, 0): "3", (9999, 1): "4", (0, 255): "5", (9999, 255): "6",
+                       (1, 2): "=SUM(b:A,10000:10000)", (4, 3): "=MAX(2:1)", (3, 4): "=SUM(E:E)"})
+        self.assertEqual(sheet.value((1, 2)), 17)
+        self.assertEqual(sheet.value((4, 3)), 17)
+        self.assertEqual(sheet.value((3, 4)), CellError.CYCLE)
+        for formula in ("=SUM(A:B2)", "=COUNT(IW:IW)", "=SUM(0:1)", "=SUM(1:10001)"):
+            with self.subTest(formula=formula):
+                sheet.edit((2, 2), formula)
+                self.assertEqual(sheet.value((2, 2)), CellError.REFERENCE)
 
     def test_draft_history_is_independent_of_sheet(self):
         sheet = Sheet({(0, 0): "initial"})
@@ -191,6 +202,87 @@ class SuperSheetTests(unittest.IsolatedAsyncioTestCase):
         if screen is None:
             return ""
         return "\n".join("".join(row[x].char for x in range(100)) for row in screen.data_buffer.values())
+
+    def mouse(self, row: int | None, column: int | None, code: int = 0, *, release: bool = False):
+        screen = self.editor.app.renderer.last_rendered_screen
+        assert screen is not None
+        grid = self.editor.grid
+        area = next(area for window, area in screen.visible_windows_to_write_positions.items()
+                    if window.content is grid)
+        x = 2 if column is None else GUTTER + (column-grid.left)*grid.column_width + 2
+        y = 0 if row is None else grid.visible_rows.index((row, 0))+1
+        self.pipe.send_text(f"\x1b[<{code};{area.xpos+x+1};{area.ypos+y+1}{'m' if release else 'M'}")
+
+    def click(self, row: int | None, column: int | None):
+        self.mouse(row, column)
+        self.mouse(row, column, release=True)
+
+    async def test_formula_click_inserts_at_caret_without_committing(self):
+        self.editor.replace_sheet(Sheet({(0, 0): "=2*3", (0, 1): "4"}))
+        self.pipe.send_text("\x1bOQ\x1b[D\x1b[D")
+        await self.wait_for(lambda: self.editor.editing and self.editor.field.buffer.cursor_position == 2)
+        self.click(0, 1)
+        await self.wait_for(lambda: self.editor.field.text == "=2B1*3")
+        self.assertEqual(self.editor.field.buffer.cursor_position, 4)
+        self.assertEqual(self.editor.grid.cursor, (0, 0))
+        self.assertTrue(self.editor.app.layout.has_focus(self.editor.field))
+        self.assertEqual(self.editor.sheet.raw((0, 0)), "=2*3")
+        self.pipe.send_text("\x01")  # Replace the selected expression, keeping its formula marker.
+        await self.wait_for(lambda: self.editor.field.buffer.selection_state is not None)
+        self.click(0, 1)
+        await self.wait_for(lambda: self.editor.field.text == "=B1")
+        self.pipe.send_text("+1\r")
+        await self.wait_for(lambda: not self.editor.editing)
+        self.assertEqual(self.editor.sheet.value((0, 0)), 5)
+        self.assertEqual(len(self.editor.sheet.undo_stack), 1)
+
+    async def test_formula_mouse_drag_and_headers_insert_evaluable_ranges(self):
+        self.editor.replace_sheet(Sheet({(1, 1): "2", (2, 2): "3", (9999, 1): "4", (1, 255): "5"}))
+        self.pipe.send_text("=SUM(")
+        await self.wait_for(lambda: self.editor.field.text == "=SUM(")
+        self.mouse(2, 2)
+        self.mouse(1, 1, 32)
+        await self.wait_for(lambda: self.editor.grid.drag_bounds == (1, 1, 2, 2))
+        self.assertEqual(self.editor.field.text, "=SUM(")
+        self.mouse(1, 1, release=True)
+        await self.wait_for(lambda: self.editor.field.text == "=SUM(B2:C3")
+        self.pipe.send_text(",")
+        await self.wait_for(lambda: self.editor.field.text.endswith(","))
+        self.click(None, 1)
+        await self.wait_for(lambda: self.editor.field.text == "=SUM(B2:C3,B:B")
+        self.pipe.send_text(",")
+        await self.wait_for(lambda: self.editor.field.text.endswith(","))
+        self.click(1, None)
+        await self.wait_for(lambda: self.editor.field.text == "=SUM(B2:C3,B:B,2:2")
+        self.pipe.send_text(")\r")
+        await self.wait_for(lambda: not self.editor.editing)
+        self.assertEqual(self.editor.sheet.value((0, 0)), 18)
+        self.assertIsNone(self.editor.grid.reference)
+
+    async def test_grid_drag_header_selection_and_nonformula_click(self):
+        self.mouse(2, 2)
+        self.mouse(1, 1, release=True)
+        await self.wait_for(lambda: self.editor.grid.bounds == (1, 1, 2, 2))
+        self.mouse(None, 2)
+        self.mouse(None, 1, release=True)
+        await self.wait_for(lambda: self.editor.grid.bounds == (0, 1, 9999, 2))
+        self.click(1, None)
+        await self.wait_for(lambda: self.editor.grid.bounds == (1, 0, 1, 255))
+        self.pipe.send_text("Text")
+        await self.wait_for(lambda: self.editor.field.text == "Text")
+        target = self.editor.grid.cursor
+        self.click(2, 2)
+        await self.wait_for(lambda: not self.editor.editing and self.editor.grid.cursor == (2, 2))
+        self.assertEqual(self.editor.sheet.raw(target), "Text")
+        self.pipe.send_text("=SUM(")
+        await self.wait_for(lambda: self.editor.field.text == "=SUM(")
+        self.mouse(None, 1)
+        self.mouse(None, 2, release=True)
+        await self.wait_for(lambda: self.editor.field.text == "=SUM(B:C")
+        self.pipe.send_text("\x1b")
+        await self.wait_for(lambda: not self.editor.editing)
+        self.assertIsNone(self.editor.grid.reference)
+        self.assertEqual(self.editor.sheet.raw((2, 2)), "")
 
     async def test_keyboard_mouse_and_formula_bar(self):
         self.pipe.send_text("12\t3\t=A1*B1\r")

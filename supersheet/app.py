@@ -32,8 +32,8 @@ from terminal_ui import (FILE_SHORTCUTS, MENU_ACCELERATORS, MENU_HELP, SPECIAL_C
                          replacement_message, search_form, select_buffer_text, title_line)
 from true_render import InlineRender, Scene, open_view
 
-from .formulas import COLUMNS, ROWS, Address, CellError, FormulaError, cell_name, parse_address
-from .grid import Grid, value_text, visible_text
+from .formulas import COLUMNS, ROWS, Address, CellError, FormulaError, cell_name, parse_address, range_name
+from .grid import Axis, Grid, selection_bounds, value_text, visible_text
 from .sheet import EMPTY_CELL, NUMBER_FORMATS, Cell, Sheet, load_sheet, normalized
 
 THEME = editor_theme({
@@ -60,7 +60,8 @@ HELP = (
     "Alt+Enter          Insert a line break while editing\n"
     "Delete             Clear the selected cell\n"
     "Ctrl+Z / Ctrl+Y    Undo / redo cell changes\n"
-    "Shift+arrows       Select a cell range\n"
+    "Drag / Shift+arrows Select a cell range\n"
+    "Click row or column headers to select whole rows or columns.\n"
     "Ctrl+A             Select the used grid\n"
     "Ctrl+C/X/V         Copy / cut / paste a cell range\n"
     "Ctrl+F / F3 / F8   Find / next / replace cell contents\n"
@@ -74,6 +75,9 @@ HELP = (
     + MENU_HELP + MENU_ACCELERATORS + "\n"
     "Start formulas with =, for example =A2*B2 or\n"
     "=SUM(C2:C8). Use +, -, *, / and parentheses.\n"
+    "While editing a formula, click a cell or drag across a range\n"
+    "to insert its reference at the caret. Click or drag over row\n"
+    "and column headers for references like 3:3 or A:C.\n"
     "Functions include SUM, AVERAGE, MIN, MAX and COUNT.\n"
     "Start a value with an apostrophe to keep it as text.\n\n"
     "Embed a color ASCII image in the selected cell. Cut and paste\n"
@@ -88,6 +92,7 @@ class SheetTab:
     anchor: Address | None = None
     scroll: Address = (0, 0)
     recovery: Recovery = field(default_factory=Recovery)
+    axis: Axis | None = None
 
 
 @dataclass(frozen=True)
@@ -106,11 +111,12 @@ class SuperSheet:
         self.search = ("", False, False)
         self.last_match: tuple[Sheet, int, Address, tuple[str, bool, bool], int] | None = None
         self.clipboard: CellBlock | None = None
-        self.grid = Grid(lambda: self.sheet, self.select_cell, self.move)
+        self.grid = Grid(lambda: self.sheet, self.select_grid_range, self.move)
         self.editing = False
         self.busy = False
         self.message = ""
         self.field = TextArea(height=1, wrap_lines=False, style="class:formula-edit")
+        self.field.buffer.on_text_changed += lambda _: self.clear_formula_reference()
         self.raster = InlineRender(self.raster_scene)
         self.raster_key = None
         self.raster_frame: Scene | None = None
@@ -172,6 +178,8 @@ class SuperSheet:
 
     def hints(self) -> str:
         if self.editing:
+            if self.field.text.startswith("="):
+                return "  Click or drag cells or headers   Enter Commit   Esc Cancel"
             return "  Enter Commit   Esc Cancel   Alt+Enter New line   F10 Menus"
         return "  Arrows Move   F2 Edit   Del Clear   F10 Menus   Ctrl+Q Quit"
 
@@ -182,7 +190,7 @@ class SuperSheet:
             return "  " + visible_text(self.message)
         top, left, bottom, right = self.grid.bounds
         if (top, left) != (bottom, right):
-            return f"  {cell_name((top, left))}:{cell_name((bottom, right))} selected"
+            return f"  {range_name(self.grid.bounds)} selected"
         value = self.sheet.value(self.grid.cursor)
         cell = self.sheet.cell(self.grid.cursor)
         props = cell.properties
@@ -196,17 +204,52 @@ class SuperSheet:
         if self.editing:
             return
         self.grid.anchor = (self.grid.anchor or self.grid.cursor) if extend else None
+        if not extend:
+            self.grid.axis = None
+        self.grid.clear_drag()
         self.grid.cursor = address
         self.last_match = None
         self.message = ""
         self.app.invalidate()
 
-    def select_cell(self, address: Address, extend: bool = False):
-        if self.busy or not (0 <= address[0] < ROWS and 0 <= address[1] < COLUMNS):
+    def select_grid_range(self, first: Address, last: Address, axis: Axis | None, extend: bool):
+        if self.busy:
             return
-        if self.editing and address != self.grid.cursor:
+        if self.editing:
+            if self.field.text.startswith("="):
+                bounds = selection_bounds(first, last, axis)
+                buffer = self.field.buffer
+                start, end = buffer.document.selection_range()
+                # Keep the formula marker when the caret or selection includes it.
+                start, end = max(1, start), max(1, end)
+                reference = range_name(bounds)
+                buffer.save_to_undo_stack()
+                buffer.set_document(Document(buffer.text[:start] + reference + buffer.text[end:],
+                                             start + len(reference)))
+                self.grid.reference = bounds
+                self.app.invalidate()
+                return
+            if first == last == self.grid.cursor and axis is None:
+                return
             self.finish_edit(True)
-        self.select(address, extend)
+        if axis == "row":
+            last = last[0], first[1]
+        if axis == "column":
+            last = first[0], last[1]
+        extend = extend and self.grid.axis == axis
+        self.select(last, extend)
+        if not extend and first != last:
+            self.grid.anchor = first
+        self.grid.axis = axis
+        self.app.layout.focus(self.grid)
+
+    def select_cell(self, address: Address):
+        if 0 <= address[0] < ROWS and 0 <= address[1] < COLUMNS:
+            self.select_grid_range(address, address, None, False)
+
+    def clear_formula_reference(self):
+        self.grid.reference = None
+        self.grid.clear_drag()
 
     def move(self, rows: int, columns: int, extend: bool = False):
         if self.busy:
@@ -221,8 +264,10 @@ class SuperSheet:
             self.app.layout.focus(self.field)
             return
         value = self.sheet.raw(self.grid.cursor) if replacement is None else replacement
+        self.clear_formula_reference()
         self.field.buffer.reset(Document(value, len(value)))
         self.grid.anchor = None
+        self.grid.axis = None
         self.editing = True
         self.app.layout.focus(self.field)
 
@@ -231,6 +276,7 @@ class SuperSheet:
             return
         if commit:
             self.sheet.edit(self.grid.cursor, self.field.text)
+        self.clear_formula_reference()
         self.editing = False
         self.app.layout.focus(self.grid)
         self.move(rows, columns)
@@ -272,10 +318,12 @@ class SuperSheet:
         tab = self.tabs[self.active]
         if index != self.active:
             tab.cursor, tab.anchor, tab.scroll = self.grid.cursor, self.grid.anchor, (self.grid.top, self.grid.left)
+            tab.axis = self.grid.axis
         self.active = index
         tab = self.tabs[index]
         self.select(tab.cursor)
         self.grid.anchor = tab.anchor
+        self.grid.axis = tab.axis
         self.grid.top, self.grid.left = tab.scroll
         self.raster.viewport.clear()
         self.raster_frame = self.raster_key = None

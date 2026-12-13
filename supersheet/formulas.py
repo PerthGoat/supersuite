@@ -8,6 +8,7 @@ from enum import Enum
 
 ROWS, COLUMNS = 10_000, 256
 Address = tuple[int, int]
+Bounds = tuple[int, int, int, int]
 Scalar = float | str | None
 NUMBER = r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?"
 NUMERIC = re.compile(r"[+-]?" + NUMBER)
@@ -45,6 +46,16 @@ def cell_name(address: Address) -> str:
     return f"{column_name(column)}{row+1}"
 
 
+def range_name(bounds: Bounds) -> str:
+    top, left, bottom, right = bounds
+    if top == 0 and bottom == ROWS-1:
+        return f"{column_name(left)}:{column_name(right)}"
+    if left == 0 and right == COLUMNS-1:
+        return f"{top+1}:{bottom+1}"
+    start, end = cell_name((top, left)), cell_name((bottom, right))
+    return start if start == end else f"{start}:{end}"
+
+
 def parse_address(text: str) -> Address:
     match = REFERENCE.fullmatch(text.strip())
     if match:
@@ -56,6 +67,20 @@ def parse_address(text: str) -> Address:
         if row <= ROWS and column <= COLUMNS:
             return row-1, column-1
     raise FormulaError(CellError.REFERENCE)
+
+
+def parse_range(first: str, last: str) -> Bounds:
+    if first.isalpha() and last.isalpha():
+        left, right = sorted((parse_address(first + "1")[1], parse_address(last + "1")[1]))
+        return 0, left, ROWS-1, right
+    if first.isdecimal() and last.isdecimal():
+        top, bottom = sorted((parse_address("A" + first)[0], parse_address("A" + last)[0]))
+        return top, 0, bottom, COLUMNS-1
+    row, column = parse_address(first)
+    end_row, end_column = parse_address(last)
+    top, bottom = sorted((row, end_row))
+    left, right = sorted((column, end_column))
+    return top, left, bottom, right
 
 
 def finite(number: float) -> float:
@@ -134,11 +159,9 @@ class Formula:
         self.expect("(")
         while True:
             if self.peek(1) == ":":
-                row, column = parse_address(self.take())
+                first = self.take()
                 self.expect(":")
-                end_row, end_column = parse_address(self.take())
-                top, bottom = sorted((row, end_row))
-                left, right = sorted((column, end_column))
+                top, left, bottom, right = parse_range(first, self.take())
                 area = (bottom-top+1)*(right-left+1)
                 addresses: Iterable[Address]
                 if self.populated is not None and area > 4*len(self.populated):

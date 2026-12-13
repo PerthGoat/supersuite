@@ -20,6 +20,8 @@ Each open document owns an independent `Recovery` in `suite_files.py`. Recovery 
 
 SuperWrite bulk replacement copies spans in one pass and remaps bookmarks and object anchors. SuperSheet sorts only occupied cells within the requested range, including formatting and images. `tests/test_fuzz.py` uses fixed seeds and reference implementations to check these optimizations, rich editing, rendering, and native file validation.
 
+In SuperSheet, click or drag on the grid to insert references into the active formula draft. The edit address stays fixed. Column and row headers produce references such as `B:D` and `2:4`, which aggregates resolve using the sheet limits and the same sparse evaluation as rectangular ranges. Without a formula edit, the same grid gestures select cells, rows, or columns.
+
 ## Verification
 
 Activate the environment containing the development dependencies before running `python -m unittest discover -s tests` and `python -m pyright`. Pyright uses the active interpreter. Use the same interpreter for Pylance. Editor tests exercise prompt_toolkit with pipe input and dummy output. Check the rendered terminal with both pointer and keyboard for interaction changes.
