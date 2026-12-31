@@ -16,7 +16,8 @@ from suite_files import atomic_write
 from superwrite.objects import EmbeddedImage
 
 from .formulas import (
-    COLUMNS, NUMERIC, ROWS, Address, CellError, Formula, FormulaError, Scalar, cell_name, column_name, finite, parse_address,
+    COLUMNS, NUMERIC, ROWS, Address, Bounds, CellError, Formula, FormulaError, Scalar, cell_name, column_name, finite,
+    parse_address, shifted_formula,
 )
 
 Value = Scalar | CellError
@@ -198,6 +199,30 @@ class Sheet:
 
     def edit_cells(self, changes: Mapping[Address, str], focus: Address):
         self.edit_data({address: replace(self.cell(address), raw=text) for address, text in changes.items()}, focus)
+
+    def fill(self, bounds: Bounds, focus: Address, *, vertical: bool, source: int):
+        """Extend a source row or column into an already bounded selection."""
+        top, left, bottom, right = bounds
+        if vertical:
+            source_bounds = source, left, source, right
+            first, last = top, bottom
+            axis = 0
+        else:
+            source_bounds = top, source, bottom, source
+            first, last = left, right
+            axis = 1
+        # Blank source cells also replace existing destinations, without storing
+        # every blank in a large rectangle.
+        changes = {a: EMPTY_CELL for a in self.occupied_in(bounds) if a[axis] != source}
+        for row, column in self.occupied_in(source_bounds):
+            cell = self.cell((row, column))
+            for index in range(first, last+1):
+                if index == source:
+                    continue
+                target = (index, column) if vertical else (row, index)
+                text = shifted_formula(cell.raw, target[0]-row, target[1]-column)
+                changes[target] = replace(cell, raw=text) if text != cell.raw else cell
+        self.edit_data(changes, focus)
 
     def edit_columns(self, columns: dict[int, ColumnProperties], focus: Address, *, reset_numbers: bool = False):
         # Changing a column's number format replaces earlier cell overrides in one undo step.

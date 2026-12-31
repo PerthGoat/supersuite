@@ -12,8 +12,10 @@ Bounds = tuple[int, int, int, int]
 Scalar = float | str | None
 NUMBER = r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[Ee][+-]?[0-9]+)?"
 NUMERIC = re.compile(r"[+-]?" + NUMBER)
-TOKEN = re.compile(NUMBER + r"|[A-Za-z]+[0-9]*|\S")
-REFERENCE = re.compile(r"([A-Za-z]{1,2})([1-9][0-9]{0,4})")
+TOKEN = re.compile(NUMBER + r"|#REF!|\$?[A-Za-z]+(?:\$?[0-9]+)?|\$[0-9]+|\S")
+REFERENCE = re.compile(r"(\$?)([A-Za-z]{1,2})(\$?)([1-9][0-9]{0,4})")
+COLUMN_REFERENCE = re.compile(r"(\$?)([A-Za-z]{1,2})")
+ROW_REFERENCE = re.compile(r"(\$?)([1-9][0-9]{0,4})")
 PRECEDENCE = {"+": 1, "-": 1, "*": 2, "/": 2}
 FUNCTIONS = {"SUM", "AVERAGE", "MIN", "MAX", "COUNT"}
 
@@ -57,30 +59,85 @@ def range_name(bounds: Bounds) -> str:
 
 
 def parse_address(text: str) -> Address:
+    return _parse_address(text, anchored=False)
+
+
+def _parse_address(text: str, *, anchored: bool) -> Address:
     match = REFERENCE.fullmatch(text.strip())
     if match:
-        letters, digits = match.groups()
-        column = 0
-        for letter in letters.upper():
-            column = column*26 + ord(letter) - 64
-        row = int(digits)
-        if row <= ROWS and column <= COLUMNS:
-            return row-1, column-1
+        fixed_column, letters, fixed_row, digits = match.groups()
+        if anchored or not (fixed_column or fixed_row):
+            column = _column_index(letters)
+            row = int(digits)
+            if row <= ROWS and column < COLUMNS:
+                return row-1, column
     raise FormulaError(CellError.REFERENCE)
 
 
+def _column_index(letters: str) -> int:
+    column = 0
+    for letter in letters.upper():
+        column = column*26 + ord(letter) - 64
+    return column-1
+
+
 def parse_range(first: str, last: str) -> Bounds:
-    if first.isalpha() and last.isalpha():
-        left, right = sorted((parse_address(first + "1")[1], parse_address(last + "1")[1]))
+    if COLUMN_REFERENCE.fullmatch(first) and COLUMN_REFERENCE.fullmatch(last):
+        left, right = sorted((_parse_address(first + "1", anchored=True)[1],
+                              _parse_address(last + "1", anchored=True)[1]))
         return 0, left, ROWS-1, right
-    if first.isdecimal() and last.isdecimal():
-        top, bottom = sorted((parse_address("A" + first)[0], parse_address("A" + last)[0]))
+    if ROW_REFERENCE.fullmatch(first) and ROW_REFERENCE.fullmatch(last):
+        top, bottom = sorted((_parse_address("A" + first, anchored=True)[0],
+                              _parse_address("A" + last, anchored=True)[0]))
         return top, 0, bottom, COLUMNS-1
-    row, column = parse_address(first)
-    end_row, end_column = parse_address(last)
+    row, column = _parse_address(first, anchored=True)
+    end_row, end_column = _parse_address(last, anchored=True)
     top, bottom = sorted((row, end_row))
     left, right = sorted((column, end_column))
     return top, left, bottom, right
+
+
+def shifted_formula(raw: str, rows: int, columns: int) -> str:
+    """Translate references by the distance from the original formula cell."""
+    if not raw.startswith("=") or not (rows or columns):
+        return raw
+    tokens = list(TOKEN.finditer(raw, 1))
+    parts = []
+    start = 0
+    for i, match in enumerate(tokens):
+        token = match[0]
+        if cell := REFERENCE.fullmatch(token):
+            anchor_col, col, anchor_row, row = cell.groups()
+        elif (i > 0 and tokens[i-1][0] == ":") or (i+1 < len(tokens) and tokens[i+1][0] == ":"):
+            anchor_col, col, anchor_row, row = "", "", "", ""
+            if whole_column := COLUMN_REFERENCE.fullmatch(token):
+                anchor_col, col = whole_column.groups()
+            elif whole_row := ROW_REFERENCE.fullmatch(token):
+                anchor_row, row = whole_row.groups()
+            else:
+                continue
+        else:
+            continue
+        next_col = _column_index(col) if col else 0
+        next_row = int(row)-1 if row else 0
+        valid = next_col < COLUMNS and next_row < ROWS
+        if col and not anchor_col:
+            next_col += columns
+        if row and not anchor_row:
+            next_row += rows
+        replacement = CellError.REFERENCE.value
+        if valid and 0 <= next_col < COLUMNS and 0 <= next_row < ROWS:
+            letters = col
+            if col and columns and not anchor_col:
+                letters = column_name(next_col)
+                if col.islower():
+                    letters = letters.lower()
+            replacement = anchor_col + letters + anchor_row + (str(next_row+1) if row else "")
+        if replacement != token:
+            parts.extend((raw[start:match.start()], replacement))
+            start = match.end()
+    parts.append(raw[start:])
+    return "".join(parts)
 
 
 def finite(number: float) -> float:
@@ -134,8 +191,10 @@ class Formula:
             value = finite(float(token))
         elif token.upper() in FUNCTIONS:
             value = self.aggregate(token.upper())
-        elif token and token[0].isascii() and token[0].isalpha():
-            value = self.resolve(parse_address(token))
+        elif token == CellError.REFERENCE.value:
+            raise FormulaError(CellError.REFERENCE)
+        elif token and (token[0] == "$" or (token[0].isascii() and token[0].isalpha())):
+            value = self.resolve(_parse_address(token, anchored=True))
         else:
             raise FormulaError(CellError.SYNTAX)
 

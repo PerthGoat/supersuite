@@ -16,7 +16,7 @@ from prompt_toolkit.utils import get_cwidth
 from supersheet.app import SuperSheet
 from supersheet.clipboard import CellBlock, SheetClipboard
 from supersheet.columns import fitted_columns
-from supersheet.formulas import CellError, cell_name, parse_address
+from supersheet.formulas import CellError, cell_name, parse_address, shifted_formula
 from supersheet.grid import GUTTER, Grid
 from supersheet.sheet import Cell, CellProperties, ColumnProperties, Sheet, load_sheet
 from supersuite.launcher import APPS
@@ -162,6 +162,41 @@ class SheetTests(unittest.TestCase):
                 sheet.edit((2, 2), formula)
                 self.assertEqual(sheet.value((2, 2)), CellError.REFERENCE)
 
+    def test_formula_fill_translates_relative_and_anchored_references(self):
+        formula = "= sum(a1 : B$2,$C3,$D$4, e:$F, 3:$4) + 1e2"
+        self.assertEqual(shifted_formula(formula, 1, 2), "= sum(c2 : D$2,$C4,$D$4, g:$F, 4:$4) + 1e2")
+        self.assertEqual(shifted_formula("'=A1", 1, 1), "'=A1")
+        self.assertEqual(shifted_formula("=SUM(IV9999:IV10000)", 1, 0), "=SUM(IV10000:#REF!)")
+        self.assertEqual(shifted_formula("=SUM(A:B)+$A1", -1, -1), "=SUM(#REF!:A)+#REF!")
+        sheet = Sheet({(0, 0): "2", (1, 0): "3", (0, 1): "10", (1, 1): "20"})
+        sheet.edit((3, 3), "=SUM($A1:A$2,$B:$B,$1:$1)+$B$2+1e1")
+        self.assertEqual(sheet.value((3, 3)), 77)
+        sheet.edit((3, 3), "=SUM(A1:#REF!)")
+        self.assertEqual(sheet.value((3, 3)), CellError.REFERENCE)
+        sheet.edit((3, 3), "=2+#REF!")
+        self.assertEqual(sheet.value((3, 3)), CellError.REFERENCE)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "filled.ssheet"
+            sheet.save(path)
+            self.assertEqual(load_sheet(path).raw((3, 3)), "=2+#REF!")
+
+    def test_fill_copies_style_and_blanks_without_touching_source_or_column_settings(self):
+        source = Cell("=$A1", CellProperties(bold=True, note="Important"))
+        sheet = Sheet({(0, 0): "1", (1, 0): "2", (2, 0): "3", (1, 2): "erase"},
+                      columns={1: ColumnProperties(25)})
+        sheet.edit_data({(0, 1): source}, (0, 1))
+        before = sheet.snapshot()
+        sheet.fill((0, 1, 2, 2), (0, 1), vertical=True, source=0)
+        self.assertEqual(sheet.cell((0, 1)), source)
+        self.assertEqual(sheet.cell((2, 1)), Cell("=$A3", source.properties))
+        self.assertEqual(sheet.value((2, 1)), 3)
+        self.assertEqual(sheet.raw((1, 2)), "")
+        self.assertEqual(sheet.column(1).width, 25)
+        self.assertEqual(sheet.undo(), (0, 1))
+        self.assertEqual(sheet.snapshot(), before)
+        self.assertEqual(sheet.redo(), (0, 1))
+        self.assertEqual(sheet.value((1, 1)), 2)
+
     def test_draft_history_is_independent_of_sheet(self):
         sheet = Sheet({(0, 0): "initial"})
         sheet.edit((0, 0), "committed")
@@ -300,13 +335,18 @@ class SuperSheetTests(unittest.IsolatedAsyncioTestCase):
             return ""
         return "\n".join("".join(row[x].char for x in range(100)) for row in screen.data_buffer.values())
 
-    def mouse(self, row: int | None, column: int | None, code: int = 0, *, release: bool = False):
+    def mouse(self, row: int | None, column: int | None, code: int = 0, *,
+              release: bool = False, divider: bool = False):
         screen = self.editor.app.renderer.last_rendered_screen
         assert screen is not None
         grid = self.editor.grid
         area = next(area for window, area in screen.visible_windows_to_write_positions.items()
                     if window.content is grid)
-        x = 2 if column is None else GUTTER + (column-grid.left)*grid.column_width + 2
+        if column is None:
+            x = 2
+        else:
+            x = GUTTER + sum(width for c, width in grid.widths.items() if c < column)
+            x += grid.widths[column]-1 if divider else 2
         y = 0 if row is None else grid.visible_rows.index((row, 0))+1
         self.pipe.send_text(f"\x1b[<{code};{area.xpos+x+1};{area.ypos+y+1}{'m' if release else 'M'}")
 
@@ -416,6 +456,60 @@ class SuperSheetTests(unittest.IsolatedAsyncioTestCase):
         await self.wait_for(lambda: not self.editor.editing)
         self.assertIsNone(self.editor.grid.reference)
         self.assertEqual(self.editor.sheet.raw((2, 2)), "")
+
+    async def test_formula_handle_previews_and_fills_down_then_undoes_one_edit(self):
+        sheet = Sheet({(0, 0): "2", (1, 0): "3", (2, 0): "4", (0, 1): "=A1*2", (1, 1): "old"},
+                      columns={0: ColumnProperties(10), 1: ColumnProperties(23)})
+        self.editor.replace_sheet(sheet)
+        await self.wait_for(lambda: self.editor.grid.widths.get(1) == 23)
+        self.click(0, 1)
+        await self.wait_for(lambda: "Drag ■ to fill" in self.rendered_text())
+        self.mouse(0, 1, divider=True)
+        self.mouse(2, 2, 32)
+        await self.wait_for(lambda: "Fill B1:B3" in self.rendered_text())
+        self.assertEqual(sheet.raw((1, 1)), "old")
+        self.assertFalse(sheet.dirty)
+        self.mouse(2, 2, release=True)
+        await self.wait_for(lambda: sheet.raw((2, 1)) == "=A3*2")
+        self.assertEqual(sheet.raw((1, 1)), "=A2*2")
+        self.assertEqual(sheet.value((2, 1)), 8)
+        self.assertEqual(self.editor.grid.bounds, (0, 1, 2, 1))
+        self.assertTrue(self.editor.app.layout.has_focus(self.editor.grid))
+        self.assertEqual(len(sheet.undo_stack), 1)
+        self.pipe.send_text("\x1a")
+        await self.wait_for(lambda: not sheet.dirty)
+        self.assertEqual(sheet.raw((1, 1)), "old")
+
+    async def test_formula_handle_cancel_and_fill_left(self):
+        sheet = Sheet({(2, 2): "=C2+$A$1"})
+        self.editor.replace_sheet(sheet)
+        self.click(2, 2)
+        await self.wait_for(lambda: "Drag ■ to fill" in self.rendered_text())
+        self.mouse(2, 2, divider=True)
+        self.mouse(2, 0, 32)
+        await self.wait_for(lambda: "Fill A3:C3" in self.rendered_text())
+        self.pipe.send_text("\x1b")
+        await self.wait_for(lambda: self.editor.grid.fill_target is None)
+        self.mouse(2, 0, release=True)
+        await self.wait_for(lambda: self.editor.grid.cursor == (2, 0))
+        self.assertFalse(sheet.dirty)
+        self.click(2, 2)
+        await self.wait_for(lambda: self.editor.grid.cursor == (2, 2))
+        self.mouse(2, 2, divider=True)
+        self.mouse(2, 0, release=True)
+        await self.wait_for(lambda: sheet.raw((2, 0)) == "=A2+$A$1")
+        self.assertEqual(sheet.raw((2, 1)), "=B2+$A$1")
+
+    async def test_fill_down_and_right_shortcuts(self):
+        sheet = Sheet({(0, 0): "=A$8+1", (0, 1): "=2+$A8"})
+        self.editor.replace_sheet(sheet)
+        self.pipe.send_text("\x1b[1;2C\x1b[1;2B\x04")
+        await self.wait_for(lambda: sheet.raw((1, 1)) == "=2+$A9")
+        self.assertEqual(sheet.raw((1, 0)), "=A$8+1")
+        self.pipe.send_text("\x1b[1;2C\x12")
+        await self.wait_for(lambda: sheet.raw((1, 2)) == "=C$8+1")
+        self.assertEqual(sheet.raw((0, 1)), "=B$8+1")
+        self.assertEqual(len(sheet.undo_stack), 2)
 
     async def test_drag_divider_previews_then_commits_once_without_editing_formula(self):
         self.pipe.send_text("=SUM(")

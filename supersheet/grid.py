@@ -67,13 +67,18 @@ class Resize:
 class Grid(UIControl):
     def __init__(self, sheet: Callable[[], Sheet], select: Callable[[Address, Address, Axis | None, bool], None],
                  move: Callable[[int, int], None], *, preview_drag: Callable[[Bounds | None], None] | None = None,
-                 resize: Callable[[int, int], None] | None = None):
+                 resize: Callable[[int, int], None] | None = None,
+                 fill: Callable[[Address, Address], None] | None = None,
+                 can_fill: Callable[[], bool] = lambda: True):
         self.sheet = sheet
         self.select = select
         self.move = move
         self.preview_drag = preview_drag
         self.resize = resize
         self.resizing: Resize | None = None
+        self.fill = fill
+        self.can_fill = can_fill
+        self.fill_target: Address | None = None
         self.cursor: Address = (0, 0)
         self.anchor: Address | None = None
         self.axis: Axis | None = None
@@ -100,6 +105,13 @@ class Grid(UIControl):
     def clear_drag(self):
         self.drag_start = self.drag_bounds = None
         self.resizing = None
+        self.fill_target = None
+
+    @property
+    def has_fill_handle(self) -> bool:
+        return (self.fill is not None and self.axis is None and self.anchor in (None, self.cursor)
+                and self.cursor[1] in self.dividers.values() and self.can_fill()
+                and self.sheet().raw(self.cursor).startswith("="))
 
     def cancel_drag(self):
         had_preview = self.drag_bounds is not None
@@ -190,7 +202,8 @@ class Grid(UIControl):
         selected_row, selected_column = self.cursor
         header = y == 0
         row, image_line = (-1, 0) if header else self.visible_rows[y-1]
-        top, left, bottom, right = self.drag_bounds or self.reference or self.bounds
+        fill_bounds = selection_bounds(self.cursor, self.fill_target) if self.fill_target is not None else None
+        top, left, bottom, right = fill_bounds or self.drag_bounds or self.reference or self.bounds
         row_selected = top <= row <= bottom
         row_header_selected = row == selected_row or (row_selected and (top, bottom) != (0, ROWS-1))
         heading = "class:grid-axis-active" if row_header_selected else "class:grid-axis"
@@ -209,7 +222,7 @@ class Grid(UIControl):
                 if address == self.cursor:
                     style = "class:grid-active"
                 elif row_selected and column_selected:
-                    style = "class:grid-selected"
+                    style = "class:grid-fill-preview" if fill_bounds else "class:grid-selected"
                 image = sheet.images.get(address)
                 if image_line:
                     label = " " * (span-1)
@@ -229,8 +242,12 @@ class Grid(UIControl):
                     alignment = sheet.column(column).align(value)
                     label = " " + fit(display, span-3, right=alignment == "right", center=alignment == "center")
                     label += "▸" if props.note else " "
-            rule = "…" if header and column == self.clipped else "│"
-            line.extend([(style, label), ("class:grid-divider" if header else "class:grid-rule", rule)])
+            line.append((style, label))
+            if not header and not image_line and (row, column) == self.cursor and self.has_fill_handle:
+                line.append(("class:grid-fill-handle", "■"))
+            else:
+                rule = "…" if header and column == self.clipped else "│"
+                line.append(("class:grid-divider" if header else "class:grid-rule", rule))
         if self.trailing:
             line.append(("class:grid-axis" if header else "", " " * self.trailing))
         self.rendered[y] = line
@@ -260,7 +277,8 @@ class Grid(UIControl):
             self.cancel_drag()
             self.move(-3 if kind == MouseEventType.SCROLL_UP else 3, 0)
             return None
-        if kind == MouseEventType.MOUSE_MOVE and button != MouseButton.LEFT and (self.drag_start or self.resizing):
+        if (kind == MouseEventType.MOUSE_MOVE and button != MouseButton.LEFT
+                and (self.drag_start or self.resizing or self.fill_target is not None)):
             self.cancel_drag()
             return None
         if button != MouseButton.LEFT and not (kind == MouseEventType.MOUSE_UP and button == MouseButton.NONE):
@@ -276,12 +294,32 @@ class Grid(UIControl):
                     self.resize(drag.column, drag.width)
             return None
         target = self.hit(x, y)
+        if self.fill_target is not None and kind in (MouseEventType.MOUSE_MOVE, MouseEventType.MOUSE_UP):
+            source = self.cursor
+            end = source
+            if target is not None and target[1] is None:
+                row, column = target[0]
+                if abs(row-source[0]) >= abs(column-source[1]):
+                    end = row, source[1]
+                else:
+                    end = source[0], column
+            self.fill_target = end
+            if kind == MouseEventType.MOUSE_UP:
+                self.clear_drag()
+                if end != source and self.fill is not None and self.can_fill():
+                    self.fill(source, end)
+            return None
         if kind == MouseEventType.MOUSE_DOWN:
             self.cancel_drag()
             if self.resize and y == 0 and x in self.dividers:
                 column = self.dividers[x]
                 span = self.widths[column]
                 self.resizing = Resize(column, x, span, span)
+                return None
+            if (target == (self.cursor, None) and self.visible_rows[y-1][1] == 0
+                    and MouseModifier.SHIFT not in mouse_event.modifiers and self.has_fill_handle
+                    and self.dividers.get(self.screen_x(x, y)) == self.cursor[1]):
+                self.fill_target = self.cursor
                 return None
             self.drag_start = target
             return None

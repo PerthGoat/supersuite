@@ -51,6 +51,8 @@ THEME = editor_theme({
     "grid-odd": "bg:#223640 #edf6f8",
     "grid-active": "bg:#9debdc #0d3338 bold",
     "grid-selected": "bg:#375a5d #e1fff8",
+    "grid-fill-preview": "bg:#5b4835 #fff1d9",
+    "grid-fill-handle": "bg:#243d46 #f2bc70 bold",
     "grid-rule": "bg:#243d46 #4b656e",
     "grid-divider": "bg:#243d46 #8fd8c9 bold",
     "grid-error": "#ffc59d bold",
@@ -72,6 +74,7 @@ HELP = (
     "Insert > AutoSum totals a selection or numbers above or left.\n"
     "Ctrl+A             Select the used grid\n"
     "Ctrl+C/X/V         Copy / cut / paste a cell range\n"
+    "Ctrl+D / Ctrl+R    Fill from the top row / left column of a range\n"
     "Ctrl+F / F3 / F8   Find / next / replace cell contents\n"
     "Ctrl+G             Go to a cell, for example AA20\n"
     "Ctrl+N / Ctrl+O    New sheet / open sheet or CSV\n"
@@ -86,6 +89,9 @@ HELP = (
     "While editing a formula, click a cell or drag across a range\n"
     "to insert its reference at the caret. Click or drag over row\n"
     "and column headers for references like 3:3 or A:C.\n"
+    "Select a formula cell and drag its square handle to fill up,\n"
+    "down, left or right, replacing the destination cells. In $A1, the\n"
+    "column stays fixed. In A$1, the row stays fixed. $A$1 locks both.\n"
     "Functions include SUM, AVERAGE, MIN, MAX and COUNT.\n"
     "Start a value with an apostrophe to keep it as text.\n\n"
     "Embed a color ASCII image in the selected cell. Cut and paste\n"
@@ -113,7 +119,9 @@ class SuperSheet:
         self.last_match: tuple[Sheet, int, Address, tuple[str, bool, bool], int] | None = None
         self._clipboard = SheetClipboard(system=input is None)
         self.grid = Grid(lambda: self.sheet, self.select_grid_range, self.move,
-                         preview_drag=self.preview_grid_range, resize=self.resize_column)
+                         preview_drag=self.preview_grid_range, resize=self.resize_column,
+                         fill=self.fill_from_handle,
+                         can_fill=lambda: not self.editing and self.editor_focused())
         self.summary_key = None
         self.summary = ""
         self.editing = False
@@ -187,6 +195,10 @@ class SuperSheet:
             if self.field.text.startswith("="):
                 return "  Click or drag cells or headers   Enter Commit   Esc Cancel"
             return "  Enter Commit   Esc Cancel   Alt+Enter New line   F10 Menus"
+        if self.grid.fill_target is not None:
+            return "  Release Fill   Esc Cancel"
+        if self.grid.has_fill_handle:
+            return "  Drag ■ to fill   F2 Edit   Ctrl+D Fill down   Ctrl+R Fill right   F10 Menus"
         return "  Arrows Move   F2 Edit   Del Clear   F9 Columns   F10 Menus   Ctrl+Q Quit"
 
     def selection_summary(self) -> str:
@@ -209,6 +221,9 @@ class SuperSheet:
     def status(self) -> str:
         if drag := self.grid.resizing:
             return f"  Column {column_name(drag.column)}   │   Width {drag.width}   •   Release to resize"
+        if self.grid.fill_target is not None:
+            bounds = selection_bounds(self.grid.cursor, self.grid.fill_target)
+            return f"  Fill {range_name(bounds)}"
         if self.editing:
             return f"  Editing {cell_name(self.grid.cursor)}"
         if self.message:
@@ -562,6 +577,24 @@ class SuperSheet:
         self.sheet.edit_cells({address: "" for address in addresses if address in self.sheet.cells}, self.grid.cursor)
         self.message = ""
 
+    def fill_from_handle(self, source: Address, target: Address):
+        vertical = source[1] == target[1]
+        bounds = selection_bounds(source, target)
+        index = source[0] if vertical else source[1]
+        self.sheet.fill(bounds, source, vertical=vertical, source=index)
+        self.select_grid_range(source, target, None, False)
+        self.report(f"Filled {range_name(bounds)}")
+
+    def fill_selection(self, *, vertical: bool):
+        top, left, bottom, right = bounds = self.grid.bounds
+        if self.grid.axis is not None or (bottom == top if vertical else right == left):
+            direction = "two rows" if vertical else "two columns"
+            self.report(f"Select a cell range spanning at least {direction}")
+            return
+        self.grid.clear_drag()
+        self.sheet.fill(bounds, self.grid.cursor, vertical=vertical, source=top if vertical else left)
+        self.report(f"Filled {range_name(bounds)}")
+
     @property
     def clipboard(self) -> CellBlock | None:
         data = self._clipboard.data
@@ -886,6 +919,8 @@ class SuperSheet:
                      grid_action("Redo", lambda: self.history(True), "c-y"),
                      menu_item("Cut", lambda: self.copy(cut=True), "c-x"), menu_item("Copy", self.copy, "c-c"),
                      menu_item("Paste", self.paste_clipboard, "c-v"), menu_item("Select all", self.select_all, "c-a"),
+                     grid_action("Fill down", lambda: self.fill_selection(vertical=True), "c-d"),
+                     grid_action("Fill right", lambda: self.fill_selection(vertical=False), "c-r"),
                      menu_item("Edit cell", self.begin_edit, "f2"), grid_action("Clear cell values", self.clear, "delete"),
                      dialog("Change case…", self.change_case), dialog("Sort selected rows…", self.sort_rows)],
             "Search": [dialog("Find…", self.find, "c-f"), grid_action("Find next", self.find_next, "f3"),
@@ -1018,6 +1053,10 @@ class SuperSheet:
         @keys.add("escape", filter=editing)
         def cancel(event):
             self.finish_edit(False)
+
+        @keys.add("escape", filter=idle & Condition(lambda: self.grid.fill_target is not None), eager=True)
+        def cancel_fill(event):
+            self.grid.cancel_drag()
 
         @keys.add("c-a", filter=editing | modal)
         def select_text(event):
