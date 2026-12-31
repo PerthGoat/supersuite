@@ -16,7 +16,7 @@ from prompt_toolkit.output import DummyOutput
 
 from supersheet.app import SuperSheet
 from supersheet.raster_preview import COL, GUTTER, ROW, sheet_scene
-from supersheet.sheet import Sheet
+from supersheet.sheet import ColumnProperties, Sheet
 from superslide.app import SuperSlide
 from superslide.deck import demo_deck
 from superslide.raster_preview import wrap
@@ -29,6 +29,17 @@ from true_render import RGB, Raster, Scene, Viewport, blocks, font, open_view
 
 
 class RasterTests(unittest.TestCase):
+    def test_sheet_column_widths_move_preview_focus_and_click_boundaries(self):
+        sheet = Sheet({(0, 0): "20"}, columns={0: ColumnProperties(32, "right", "currency")})
+        picked = []
+        scene = sheet_scene(sheet, (0, 1), picked.append)
+        self.assertEqual(scene.width, GUTTER+5*COL)
+        self.assertEqual(scene.focus, (GUTTER+2.5*COL, ROW*1.5))
+        assert scene.select
+        scene.select(GUTTER+2*COL-1, ROW+1)
+        scene.select(GUTTER+2*COL, ROW+1)
+        self.assertEqual(picked, [(0, 0), (0, 1)])
+
     def test_sheet_raster_highlights_only_the_selected_cells(self):
         scene = sheet_scene(Sheet(), (2, 2), lambda _: None, (1, 1, 2, 2))
         image = Image.new("RGB", (int(scene.width), int(scene.height)), scene.paper)

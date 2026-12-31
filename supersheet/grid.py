@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Literal
 
 from prompt_toolkit.formatted_text import StyleAndTextTuples
@@ -12,7 +13,7 @@ from prompt_toolkit.utils import get_cwidth
 from terminal_ui import clip_cells
 
 from .formulas import COLUMNS, ROWS, Address, Bounds, CellError, column_name
-from .sheet import DEFAULT_PROPERTIES, CellProperties, Sheet, Value
+from .sheet import DEFAULT_PROPERTIES, MAX_WIDTH, MIN_WIDTH, CellProperties, Sheet, Value
 
 GUTTER, COLUMN = 6, 16
 Axis = Literal["row", "column"]
@@ -46,19 +47,33 @@ def value_text(value: Value, properties: CellProperties = DEFAULT_PROPERTIES) ->
     return "" if value is None else properties.format_number(value)
 
 
-def fit(text: str, width: int, *, right: bool = False) -> str:
+def fit(text: str, width: int, *, right: bool = False, center: bool = False) -> str:
     text = clip_cells(text, width)
     padding = " " * (width-get_cwidth(text))
+    if center:
+        middle = len(padding)//2
+        return padding[:middle] + text + padding[middle:]
     return padding + text if right else text + padding
+
+
+@dataclass
+class Resize:
+    column: int
+    start_x: int
+    initial: int
+    width: int
 
 
 class Grid(UIControl):
     def __init__(self, sheet: Callable[[], Sheet], select: Callable[[Address, Address, Axis | None, bool], None],
-                 move: Callable[[int, int], None], *, preview_drag: Callable[[Bounds | None], None] | None = None):
+                 move: Callable[[int, int], None], *, preview_drag: Callable[[Bounds | None], None] | None = None,
+                 resize: Callable[[int, int], None] | None = None):
         self.sheet = sheet
         self.select = select
         self.move = move
         self.preview_drag = preview_drag
+        self.resize = resize
+        self.resizing: Resize | None = None
         self.cursor: Address = (0, 0)
         self.anchor: Address | None = None
         self.axis: Axis | None = None
@@ -66,8 +81,12 @@ class Grid(UIControl):
         self.drag_start: tuple[Address, Axis | None] | None = None
         self.drag_bounds: Bounds | None = None
         self.top = self.left = 0
-        self.height = self.columns = 1
+        self.height = 1
         self.column_width = COLUMN
+        self.widths: dict[int, int] = {}
+        self.dividers: dict[int, int] = {}
+        self.clipped: int | None = None
+        self.trailing = 0
         self.rendered: dict[int, StyleAndTextTuples] = {}
         self.visible_rows: list[tuple[int, int]] = []
 
@@ -80,6 +99,7 @@ class Grid(UIControl):
 
     def clear_drag(self):
         self.drag_start = self.drag_bounds = None
+        self.resizing = None
 
     def cancel_drag(self):
         had_preview = self.drag_bounds is not None
@@ -87,21 +107,64 @@ class Grid(UIControl):
         if had_preview and self.preview_drag is not None:
             self.preview_drag(None)
 
+    def layout_columns(self, available: int):
+        self.column_width = available // max(1, available//COLUMN)
+        sheet = self.sheet()
+
+        def size(c: int) -> int:
+            if self.resizing and c == self.resizing.column:
+                return min(available, self.resizing.width)
+            return min(available, sheet.column(c).width or self.column_width)
+
+        # Scroll just far enough to show the cursor. Keep the divider's origin
+        # fixed while dragging, even if the cursor temporarily goes offscreen.
+        if not self.resizing:
+            current = self.cursor[1]
+            self.left = min(self.left, current)
+            used = size(current)
+            start = current
+            while start > self.left and used + size(start-1) <= available:
+                start -= 1
+                used += size(start)
+            self.left = start
+        self.widths = {}
+        self.clipped = None
+        remaining = available
+        for c in range(self.left, COLUMNS):
+            width = size(c)
+            if width > remaining:
+                if remaining >= MIN_WIDTH:
+                    self.clipped = c
+                    self.widths[c] = remaining
+                    remaining = 0
+                break
+            self.widths[c] = width
+            remaining -= width
+        if COLUMNS-1 in self.widths and not self.resizing and self.clipped is None:
+            while self.left and size(self.left-1) <= remaining:
+                self.left -= 1
+                remaining -= size(self.left)
+            self.widths = {c: size(c) for c in range(self.left, COLUMNS)}
+        self.trailing = remaining
+        self.dividers = {}
+        edge = GUTTER-1
+        for c, span in self.widths.items():
+            edge += span
+            if c != self.clipped:
+                self.dividers[edge] = c
+
     def create_content(self, width: int, height: int) -> UIContent:
         self.height = max(1, height-1)
-        self.columns = max(1, (width-GUTTER)//COLUMN)
-        self.column_width = max(5, (width-GUTTER)//self.columns)
-        row, column = self.cursor
+        self.layout_columns(max(MIN_WIDTH, width-GUTTER))
+        row = self.cursor[0]
         self.top = min(max(0, self.top, row-self.height+1), row, max(0, ROWS-self.height))
-        self.left = min(max(0, self.left, column-self.columns+1), column, max(0, COLUMNS-self.columns))
         images = self.sheet().images
-        columns = range(self.left, min(self.left+self.columns, COLUMNS))
 
         def row_height(index: int) -> int:
             if not images or self.height < 2:
                 return 1
-            return 1 + max((images[index, c].fit(self.column_width-3, self.height-1)[1]
-                            for c in columns if (index, c) in images), default=0)
+            return 1 + max((images[index, c].fit(width-3, self.height-1)[1]
+                            for c, width in self.widths.items() if (index, c) in images), default=0)
 
         # Keep the entire selected row on screen, including an attached image.
         remaining = self.height - row_height(row)
@@ -134,12 +197,12 @@ class Grid(UIControl):
         axis = "  #   " if header else f"{row+1:>5} " if image_line == 0 else " " * GUTTER
         line: StyleAndTextTuples = [(heading, axis)]
         sheet = self.sheet()
-        for column in range(self.left, min(self.left+self.columns, COLUMNS)):
+        for column, span in self.widths.items():
             column_selected = left <= column <= right
             if header:
                 column_header_selected = column == selected_column or (column_selected and (left, right) != (0, COLUMNS-1))
                 style = "class:grid-axis-active" if column_header_selected else "class:grid-axis"
-                label = column_name(column).center(self.column_width-1)
+                label = column_name(column).center(span-1)
             else:
                 address = row, column
                 style = "class:grid-even" if row % 2 == 0 else "class:grid-odd"
@@ -149,38 +212,47 @@ class Grid(UIControl):
                     style = "class:grid-selected"
                 image = sheet.images.get(address)
                 if image_line:
-                    label = " " * (self.column_width-1)
+                    label = " " * (span-1)
                     if image is not None:
-                        width, height = image.fit(self.column_width-3, self.height-1)
+                        width, height = image.fit(span-3, self.height-1)
                         if image_line <= height:
                             line.append((style, " "))
                             line.extend(image.terminal_row(width, height, image_line-1))
-                            label = " " * (self.column_width-2-width)
+                            label = " " * (span-2-width)
                 else:
                     value = sheet.value(address)
-                    props = sheet.properties.get(address, DEFAULT_PROPERTIES)
+                    props = sheet.display_properties(address)
                     if isinstance(value, CellError) and not (row_selected and column_selected or address == self.cursor):
                         style += " class:grid-error"
                     style += " " + props.style()
                     display = "[Image]" if value is None and image is not None else value_text(value, props)
-                    label = " " + fit(display, self.column_width-3, right=isinstance(value, float))
+                    alignment = sheet.column(column).align(value)
+                    label = " " + fit(display, span-3, right=alignment == "right", center=alignment == "center")
                     label += "▸" if props.note else " "
-            line.extend([(style, label), ("class:grid-rule", "│")])
+            rule = "…" if header and column == self.clipped else "│"
+            line.extend([(style, label), ("class:grid-divider" if header else "class:grid-rule", rule)])
+        if self.trailing:
+            line.append(("class:grid-axis" if header else "", " " * self.trailing))
         self.rendered[y] = line
         return line
+
+    def screen_x(self, x: int, y: int) -> int:
+        # prompt_toolkit reports character offsets. Wide glyphs occupy two cells.
+        text = "".join(fragment[1] for fragment in self.get_line(y))
+        return get_cwidth(text[:x])
 
     def hit(self, x: int, y: int) -> tuple[Address, Axis | None] | None:
         if not 0 <= y <= len(self.visible_rows):
             return None
-        # prompt_toolkit reports character offsets. Wide glyphs occupy two cells.
-        text = "".join(fragment[1] for fragment in self.get_line(y))
-        screen_x = get_cwidth(text[:x])
+        screen_x = self.screen_x(x, y)
         if screen_x < GUTTER:
             return ((self.visible_rows[y-1][0], self.cursor[1]), "row") if y else None
-        column = self.left + (screen_x-GUTTER)//self.column_width
-        if column >= min(COLUMNS, self.left+self.columns):
-            return None
-        return ((self.visible_rows[y-1][0], column), None) if y else ((self.cursor[0], column), "column")
+        edge = GUTTER
+        for column, span in self.widths.items():
+            edge += span
+            if screen_x < edge:
+                return ((self.visible_rows[y-1][0], column), None) if y else ((self.cursor[0], column), "column")
+        return None
 
     def mouse_handler(self, mouse_event: MouseEvent):
         kind, button = mouse_event.event_type, mouse_event.button
@@ -188,14 +260,29 @@ class Grid(UIControl):
             self.cancel_drag()
             self.move(-3 if kind == MouseEventType.SCROLL_UP else 3, 0)
             return None
-        if kind == MouseEventType.MOUSE_MOVE and button != MouseButton.LEFT and self.drag_start:
+        if kind == MouseEventType.MOUSE_MOVE and button != MouseButton.LEFT and (self.drag_start or self.resizing):
             self.cancel_drag()
             return None
         if button != MouseButton.LEFT and not (kind == MouseEventType.MOUSE_UP and button == MouseButton.NONE):
             return NotImplemented
-        target = self.hit(*mouse_event.position)
+        x, y = mouse_event.position
+        if self.resizing and kind in (MouseEventType.MOUSE_MOVE, MouseEventType.MOUSE_UP):
+            drag = self.resizing
+            delta = self.screen_x(x, y) - drag.start_x
+            drag.width = min(MAX_WIDTH, max(MIN_WIDTH, drag.initial + delta))
+            if kind == MouseEventType.MOUSE_UP:
+                self.clear_drag()
+                if self.resize and drag.initial != drag.width:
+                    self.resize(drag.column, drag.width)
+            return None
+        target = self.hit(x, y)
         if kind == MouseEventType.MOUSE_DOWN:
             self.cancel_drag()
+            if self.resize and y == 0 and x in self.dividers:
+                column = self.dividers[x]
+                span = self.widths[column]
+                self.resizing = Resize(column, x, span, span)
+                return None
             self.drag_start = target
             return None
         if kind == MouseEventType.MOUSE_MOVE and self.drag_start:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import math
 from bisect import bisect_left
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
@@ -32,7 +33,8 @@ from terminal_ui import (FILE_SHORTCUTS, MENU_ACCELERATORS, MENU_HELP, SPECIAL_C
                          replacement_message, search_form, select_buffer_text, title_line)
 from true_render import InlineRender, Scene, open_view
 
-from .formulas import COLUMNS, ROWS, Address, Bounds, CellError, FormulaError, cell_name, parse_address, range_name
+from .columns import column_dialog, column_label, fitted_columns
+from .formulas import COLUMNS, ROWS, Address, Bounds, CellError, FormulaError, cell_name, column_name, parse_address, range_name
 from .grid import Axis, Grid, selection_bounds, value_text, visible_text
 from .sheet import EMPTY_CELL, NUMBER_FORMATS, Cell, Sheet, load_sheet, normalized
 
@@ -48,6 +50,7 @@ THEME = editor_theme({
     "grid-active": "bg:#9debdc #0d3338 bold",
     "grid-selected": "bg:#375a5d #e1fff8",
     "grid-rule": "bg:#243d46 #4b656e",
+    "grid-divider": "bg:#243d46 #8fd8c9 bold",
     "grid-error": "#ffc59d bold",
 })
 
@@ -62,6 +65,9 @@ HELP = (
     "Ctrl+Z / Ctrl+Y    Undo / redo cell changes\n"
     "Drag / Shift+arrows Select a cell range\n"
     "Click row or column headers to select whole rows or columns.\n"
+    "Drag a column divider to resize. F9 formats selected columns.\n"
+    "Format > AutoFit columns sizes each column to its contents.\n"
+    "Insert > AutoSum totals a selection or numbers above or left.\n"
     "Ctrl+A             Select the used grid\n"
     "Ctrl+C/X/V         Copy / cut / paste a cell range\n"
     "Ctrl+F / F3 / F8   Find / next / replace cell contents\n"
@@ -111,7 +117,10 @@ class SuperSheet:
         self.search = ("", False, False)
         self.last_match: tuple[Sheet, int, Address, tuple[str, bool, bool], int] | None = None
         self.clipboard: CellBlock | None = None
-        self.grid = Grid(lambda: self.sheet, self.select_grid_range, self.move, preview_drag=self.preview_grid_range)
+        self.grid = Grid(lambda: self.sheet, self.select_grid_range, self.move,
+                         preview_drag=self.preview_grid_range, resize=self.resize_column)
+        self.summary_key = None
+        self.summary = ""
         self.editing = False
         self.busy = False
         self.message = ""
@@ -183,19 +192,38 @@ class SuperSheet:
             if self.field.text.startswith("="):
                 return "  Click or drag cells or headers   Enter Commit   Esc Cancel"
             return "  Enter Commit   Esc Cancel   Alt+Enter New line   F10 Menus"
-        return "  Arrows Move   F2 Edit   Del Clear   F10 Menus   Ctrl+Q Quit"
+        return "  Arrows Move   F2 Edit   Del Clear   F9 Columns   F10 Menus   Ctrl+Q Quit"
+
+    def selection_summary(self) -> str:
+        bounds = self.grid.bounds
+        key = (self.sheet, self.sheet.revision, bounds)
+        if self.summary_key != key:
+            addresses = self.sheet.occupied_in(bounds)
+            numbers = [value for a in addresses if isinstance(value := self.sheet.value(a), float)]
+            count = sum(a in self.sheet.cells for a in addresses)
+            self.summary = f"  {range_name(bounds)} selected   │   Count {count}"
+            if numbers:
+                try:
+                    total = math.fsum(numbers)
+                    self.summary += f"   Sum {total:.12g}   Average {total/len(numbers):.12g}"
+                except OverflowError:
+                    self.summary += "   Sum #NUM!"
+            self.summary_key = key
+        return self.summary
 
     def status(self) -> str:
+        if drag := self.grid.resizing:
+            return f"  Column {column_name(drag.column)}   │   Width {drag.width}   •   Release to resize"
         if self.editing:
             return f"  Editing {cell_name(self.grid.cursor)}"
         if self.message:
             return "  " + visible_text(self.message)
         top, left, bottom, right = self.grid.bounds
         if (top, left) != (bottom, right):
-            return f"  {range_name(self.grid.bounds)} selected"
+            return self.selection_summary()
         value = self.sheet.value(self.grid.cursor)
         cell = self.sheet.cell(self.grid.cursor)
-        props = cell.properties
+        props = self.sheet.display_properties(self.grid.cursor)
         label = "Blank" if value is None else value_text(value, props)
         if cell.image is not None:
             image = f"Image: {visible_text(cell.image.alt or 'embedded image')}"
@@ -316,10 +344,12 @@ class SuperSheet:
         self.move(rows, columns)
 
     def history(self, redo: bool):
+        columns = self.sheet.columns.copy()
         address = self.sheet.redo() if redo else self.sheet.undo()
         if address is not None:
             self.select(address)
-            self.message = "Redid cell edit" if redo else "Undid cell edit"
+            kind = "column formatting" if columns != self.sheet.columns else "cell edit"
+            self.message = ("Redid " if redo else "Undid ") + kind
 
     def start(self, operation: Callable[[], Awaitable[object]]):
         if self.busy:
@@ -359,6 +389,7 @@ class SuperSheet:
         self.grid.anchor = tab.anchor
         self.grid.axis = tab.axis
         self.grid.top, self.grid.left = tab.scroll
+        self.summary_key = None
         self.raster.viewport.clear()
         self.raster_frame = self.raster_key = None
 
@@ -677,6 +708,67 @@ class SuperSheet:
         self.sheet.edit_data(edits, self.grid.cursor)
         self.message = f"Sorted {len(ordered)} rows"
 
+    def selected_columns(self) -> range:
+        _, left, _, right = self.grid.bounds
+        return range(left, right+1)
+
+    def resize_column(self, column: int, width: int):
+        if self.busy:
+            return
+        columns = self.selected_columns()
+        if self.grid.axis != "column" or column not in columns:
+            columns = range(column, column+1)
+        self.sheet.edit_columns({c: replace(self.sheet.column(c), width=width) for c in columns}, self.grid.cursor)
+        self.report(f"{column_label(columns)}   │   Width {width}")
+
+    def autofit(self):
+        columns = self.selected_columns()
+        self.sheet.edit_columns(fitted_columns(self.sheet, columns), self.grid.cursor)
+        self.report(f"Fitted {column_label(columns)} to contents")
+
+    async def format_columns(self):
+        columns = self.selected_columns()
+        result = await column_dialog(self.dialogs, self.sheet, columns, self.grid.column_width)
+        if result is not None:
+            changes, reset_numbers = result
+            self.sheet.edit_columns(changes, self.grid.cursor, reset_numbers=reset_numbers)
+            self.report(f"Formatted columns {column_label(columns)}")
+
+    def auto_sum(self):
+        top, left, bottom, right = self.grid.bounds
+        if self.grid.axis:
+            used = [a for a in self.sheet.occupied_in(self.grid.bounds) if a in self.sheet.cells]
+            if not used:
+                self.report("Select numbers to total")
+                return
+            if self.grid.axis == "column":
+                bottom = max(r for r, _ in used)
+            else:
+                right = max(c for _, c in used)
+        target = bottom+1, right
+        if top == bottom and left != right:
+            target = bottom, right+1
+        elif (top, left) == (bottom, right) and not self.sheet.raw((top, left)):
+            # A blank active cell totals the contiguous run above, then to its left.
+            target = top, left
+            while top and isinstance(self.sheet.value((top-1, left)), float):
+                top -= 1
+            if top < bottom:
+                bottom -= 1
+            else:
+                while left and isinstance(self.sheet.value((top, left-1)), float):
+                    left -= 1
+                if left == right:
+                    self.report("Select numbers or choose a blank cell below or beside them")
+                    return
+                right -= 1
+        if target[0] >= ROWS or target[1] >= COLUMNS or self.sheet.raw(target) or target in self.sheet.images:
+            self.report("AutoSum needs an empty destination within the sheet")
+            return
+        formula = f"=SUM({range_name((top, left, bottom, right))})"
+        self.sheet.edit(target, formula)
+        self.select(target)
+
     def format_cells(self, **changes):
         top, left, bottom, right = self.grid.bounds
         edits = {}
@@ -693,9 +785,16 @@ class SuperSheet:
         self.format_cells(**{attribute: not getattr(self.sheet.cell(self.grid.cursor).properties, attribute)})
 
     async def number_format(self):
-        choice = await self.dialogs.choose("Number format for selection", list(NUMBER_FORMATS.items()))
+        options = NUMBER_FORMATS.copy()
+        if self.grid.axis != "column" and any(self.sheet.column(c).number != "general" for c in self.selected_columns()):
+            options["general"] = "Column default"
+        choice = await self.dialogs.choose("Number format for selection", list(options.items()))
         if choice:
-            self.format_cells(number=choice)
+            if self.grid.axis == "column":
+                self.sheet.edit_columns({c: replace(self.sheet.column(c), number=choice)
+                                         for c in self.selected_columns()}, self.grid.cursor, reset_numbers=True)
+            else:
+                self.format_cells(number=choice)
 
     async def note(self):
         address = self.grid.cursor
@@ -714,7 +813,8 @@ class SuperSheet:
     async def edit_image(self):
         address = self.grid.cursor
         cell = self.sheet.cell(address)
-        image = await self.dialogs.image(cell.image, max(4, self.grid.column_width-3))
+        span = self.sheet.column(address[1]).width or self.grid.column_width
+        image = await self.dialogs.image(cell.image, max(4, span-3))
         if image is not None:
             self.sheet.edit_data({address: replace(cell, image=image)}, address)
             self.message = f"Image embedded in {cell_name(address)}"
@@ -785,12 +885,13 @@ class SuperSheet:
                        dialog("Replace…", self.replace_text, "f8"), dialog("Go to cell…", self.go_to, "c-g")],
             "Insert": [dialog("Today's date", self.insert_date), dialog("Image as color ASCII…", self.edit_image),
                        dialog("Remove cell image", self.remove_image), dialog("Special character…", self.symbol),
-                       dialog("Cell note…", self.note)],
+                       dialog("Cell note…", self.note), grid_action("AutoSum", self.auto_sum)],
             "Format": [grid_action("Bold", lambda: self.toggle_style("bold"), "c-b"),
                        grid_action("Italic", lambda: self.toggle_style("italic"), "escape i"),
                        grid_action("Underline", lambda: self.toggle_style("underline"), "c-u"),
                        grid_action("Strikethrough", lambda: self.toggle_style("strike")),
-                       dialog("Number format…", self.number_format)],
+                       dialog("Number format…", self.number_format), dialog("Columns…", self.format_columns, "f9"),
+                       grid_action("AutoFit columns", self.autofit)],
             "View": [menu_item("Print preview", self.preview, "c-p"),
                      menu_item("Toggle trueRender", self.true_render, "escape p"),
                      menu_item("Switch trueRender pane", lambda: self.raster.switch_pane(self.app), "escape m")],

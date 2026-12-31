@@ -9,16 +9,83 @@ from PIL import Image
 from prompt_toolkit.data_structures import Size
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
+from prompt_toolkit.utils import get_cwidth
 
 from supersheet.app import SuperSheet
+from supersheet.columns import fitted_columns
 from supersheet.formulas import CellError, cell_name, parse_address
 from supersheet.grid import GUTTER, Grid
-from supersheet.sheet import Cell, CellProperties, Sheet, load_sheet
+from supersheet.sheet import Cell, CellProperties, ColumnProperties, Sheet, load_sheet
 from supersuite.launcher import APPS
 from superwrite.objects import DocumentObject, EmbeddedImage, import_image, object_cells
 
 
 class SheetTests(unittest.TestCase):
+    def test_column_formats_are_sparse_undoable_and_persisted(self):
+        original = CellProperties(number="percent", bold=True, note="Keep this")
+        sheet = Sheet({(0, 0): "=3/4"}, properties={(0, 0): original})
+        self.assertEqual(json.loads(sheet.native_bytes())["version"], 2)
+        props = ColumnProperties(21, "center", "currency")
+        sheet.edit_columns({0: props, 255: props}, (0, 0))
+        self.assertEqual(sheet.occupied(), {(0, 0)})
+        self.assertTrue(sheet.dirty)
+        self.assertEqual(sheet.display_properties((0, 0)), CellProperties(number="currency", bold=True, note="Keep this"))
+        self.assertEqual(sheet.display_properties((9999, 255)).number, "currency")
+        sheet.edit_columns({0: props}, (0, 0))
+        self.assertEqual(len(sheet.undo_stack), 1)
+        self.assertEqual(sheet.undo(), (0, 0))
+        self.assertFalse(sheet.dirty)
+        self.assertEqual(sheet.cell((0, 0)).properties, original)
+        sheet.redo()
+        draft = sheet.with_draft((0, 0), "=1")
+        draft.undo()
+        self.assertEqual(sheet.column(0), props)
+        with tempfile.TemporaryDirectory() as directory:
+            path = sheet.save(Path(directory) / "book.ssheet")
+            self.assertFalse(sheet.dirty)
+            self.assertEqual(json.loads(path.read_bytes())["version"], 4)
+            self.assertEqual(load_sheet(path).snapshot(), sheet.snapshot())
+            recovery = path.with_name("snapshot.ssheet")
+            recovery.write_bytes(sheet.native_bytes("book.ssheet"))
+            self.assertEqual(load_sheet(recovery).snapshot(), sheet.snapshot())
+            html = sheet.export(path.with_suffix(".html")).read_text(encoding="utf-8")
+            self.assertIn('width:21ch', html)
+            self.assertIn('text-align:center">$0.75</td>', html)
+            self.assertEqual(sheet.export(path.with_suffix(".csv")).read_text().strip(), "0.75")
+            sheet.edit_columns({0: ColumnProperties(), 255: ColumnProperties()}, (0, 0))
+            sheet.save(path)
+            self.assertEqual(load_sheet(path.with_suffix(".ssheet.bak")).columns, {0: props, 255: props})
+
+    def test_invalid_column_metadata(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "bad.ssheet"
+            for columns in ([], {"IW": {}}, {"A": {}, "a": {}}, {"A1": {}}, {"B": {"width": True}},
+                            {"C": {"width": 4}}, {"D": {"width": 121}}, {"E": {"alignment": "invalid"}},
+                            {"F": {"number": "bogus"}}):
+                path.write_text(json.dumps({"format": "supersheet", "version": 4, "cells": {}, "columns": columns}))
+                with self.subTest(columns=columns), self.assertRaises(ValueError):
+                    load_sheet(path)
+
+    def test_variable_width_hit_testing_autofit_and_scroll(self):
+        sheet = Sheet({(0, 0): "文字", (0, 1): "=1/2", (0, 2): "x"*150},
+                      columns={1: ColumnProperties(20, "left", "percent")})
+        widths = fitted_columns(sheet, range(4))
+        self.assertEqual([p.width for p in widths.values()], [7, 9, 120, 5])
+        sheet.edit_columns(widths, (0, 0))
+        grid = Grid(lambda: sheet, lambda *_: None, lambda *_: None)
+        view = grid.create_content(60, 8)
+        line = "".join(fragment[1] for fragment in view.get_line(1))
+        self.assertEqual(get_cwidth(line), 60)
+        self.assertIn("│ 50.00% │", line)
+        self.assertEqual(grid.hit(line.index("5"), 1), ((0, 1), None))
+        self.assertEqual(grid.hit(GUTTER+7, 0), ((0, 1), "column"))
+        grid.cursor = (0, 2)
+        grid.create_content(60, 8)
+        self.assertEqual(grid.widths, {2: 60-GUTTER})
+        grid.cursor = (9999, 255)
+        grid.create_content(60, 8)
+        self.assertIn(255, grid.widths)
+
     def test_formatting_preserves_cached_formulas_until_values_change(self):
         sheet = Sheet({(0, 0): "2", (0, 1): "=A1+3"})
         self.assertEqual(sheet.value((0, 1)), 5)
@@ -319,6 +386,78 @@ class SuperSheetTests(unittest.IsolatedAsyncioTestCase):
         await self.wait_for(lambda: not self.editor.editing)
         self.assertIsNone(self.editor.grid.reference)
         self.assertEqual(self.editor.sheet.raw((2, 2)), "")
+
+    async def test_drag_divider_previews_then_commits_once_without_editing_formula(self):
+        self.pipe.send_text("=SUM(")
+        await self.wait_for(lambda: self.editor.field.text == "=SUM(")
+        edge = GUTTER + self.editor.grid.column_width
+        self.pipe.send_text(f"\x1b[<0;{edge};4M\x1b[<32;{edge+4};4M")
+        await self.wait_for(lambda: self.editor.grid.widths[0] == self.editor.grid.column_width+4)
+        self.assertFalse(self.editor.sheet.dirty)
+        self.pipe.send_text(f"\x1b[<0;{edge+5};4m")
+        await self.wait_for(lambda: self.editor.sheet.column(0).width == self.editor.grid.column_width+5)
+        self.assertEqual(self.editor.field.text, "=SUM(")
+        self.assertTrue(self.editor.app.layout.has_focus(self.editor.field))
+        self.assertEqual(len(self.editor.sheet.undo_stack), 1)
+
+    async def test_format_columns_dialog_validation_apply_and_cancel(self):
+        self.mouse(None, 1)
+        self.mouse(None, 2, release=True)
+        await self.wait_for(lambda: self.editor.grid.axis == "column")
+        self.pipe.send_text("\x1b[20~")
+        await self.wait_for(lambda: "Format columns  B:C" in self.rendered_text())
+        self.pipe.send_text("1\r")
+        await self.wait_for(lambda: "Enter 5" in self.rendered_text())
+        self.assertFalse(self.editor.sheet.dirty)
+        self.pipe.send_text("12\t\x1b[B\x1b[B\t\x1b[B\t\r")
+        await self.wait_for(lambda: not self.editor.busy)
+        props = ColumnProperties(12, "center", "decimal")
+        self.assertEqual(self.editor.sheet.columns, {1: props, 2: props})
+        self.assertTrue(self.editor.app.layout.has_focus(self.editor.grid))
+        self.pipe.send_text("\x1b[20~")
+        await self.wait_for(lambda: self.editor.busy)
+        self.pipe.send_text("25\x1b")
+        await self.wait_for(lambda: not self.editor.busy)
+        self.assertTrue(self.editor.app.layout.has_focus(self.editor.grid))
+        self.assertEqual(self.editor.sheet.columns, {1: props, 2: props})
+        self.pipe.send_text("\x1a")
+        await self.wait_for(lambda: not self.editor.sheet.dirty)
+
+    async def test_auto_sum_and_live_selection_summary(self):
+        editor = self.editor
+        editor.sheet.edit_cells({(0, 0): "Label", (1, 0): "3", (2, 0): "=A2+2"}, (0, 0))
+        editor.select_grid_range((0, 0), (2, 0), None, False)
+        self.assertIn("Count 3   Sum 8   Average 4", editor.status())
+        editor.sheet.edit((1, 0), "4")
+        self.assertIn("Sum 10   Average 5", editor.status())
+        editor.select((3, 0))
+        editor.auto_sum()
+        self.assertEqual(editor.sheet.raw((3, 0)), "=SUM(A2:A3)")
+        editor.select_grid_range((1, 0), (2, 0), None, False)
+        editor.auto_sum()
+        self.assertIn("empty destination", editor.message)
+        editor.select((3, 1))
+        editor.auto_sum()
+        self.assertEqual(editor.sheet.value((3, 1)), 10)
+        editor.history(False)
+        self.assertEqual(editor.sheet.raw((3, 1)), "")
+
+    async def test_column_dialog_preserves_mixed_settings_when_only_width_changes(self):
+        sheet = self.editor.sheet
+        sheet.edit_columns({0: ColumnProperties(10, "center"), 1: ColumnProperties(12, "right", "decimal")}, (0, 0))
+        override = Cell("0.5", CellProperties(number="percent", note="keep"))
+        sheet.edit_data({(1, 1): override}, (0, 0))
+        self.editor.select_grid_range((0, 0), (0, 1), None, False)
+        self.pipe.send_text("\x1b[20~")
+        await self.wait_for(lambda: "Mixed (keep)" in self.rendered_text())
+        self.pipe.send_text("17\r")
+        await self.wait_for(lambda: not self.editor.busy)
+        self.assertEqual(sheet.column(0), ColumnProperties(17, "center"))
+        self.assertEqual(sheet.column(1), ColumnProperties(17, "right", "decimal"))
+        self.assertEqual(sheet.cell((1, 1)), override)
+        self.editor.autofit()
+        self.assertEqual(sheet.column(1).width, 9)
+        self.assertEqual(sheet.column(1).alignment, "right")
 
     async def test_keyboard_mouse_and_formula_bar(self):
         self.pipe.send_text("12\t3\t=A1*B1\r")

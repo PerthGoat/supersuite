@@ -5,7 +5,7 @@ import csv
 import json
 from collections.abc import Mapping
 from copy import copy
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
 from html import escape
 from io import StringIO
@@ -16,12 +16,35 @@ from suite_files import atomic_write
 from superwrite.objects import EmbeddedImage
 
 from .formulas import (
-    COLUMNS, NUMERIC, ROWS, Address, CellError, Formula, FormulaError, Scalar, cell_name, finite, parse_address,
+    COLUMNS, NUMERIC, ROWS, Address, CellError, Formula, FormulaError, Scalar, cell_name, column_name, finite, parse_address,
 )
 
 Value = Scalar | CellError
 
 NUMBER_FORMATS = {"general": "General", "decimal": "Two decimal places", "percent": "Percent", "currency": "USD ($)"}
+ALIGNMENTS = ("auto", "left", "center", "right")
+MIN_WIDTH, MAX_WIDTH = 5, 120
+
+
+@dataclass(frozen=True)
+class ColumnProperties:
+    width: int | None = None
+    alignment: str = "auto"
+    number: str = "general"
+
+    def __post_init__(self):
+        if self.width is not None and (type(self.width) is not int or not MIN_WIDTH <= self.width <= MAX_WIDTH):
+            raise ValueError(f"Column width must be between {MIN_WIDTH} and {MAX_WIDTH}.")
+        if self.alignment not in ALIGNMENTS or not isinstance(self.number, str) or self.number not in NUMBER_FORMATS:
+            raise ValueError("Invalid column format.")
+
+    def align(self, value: Value) -> str:
+        if self.alignment == "auto":
+            return "right" if isinstance(value, float) else "left"
+        return self.alignment
+
+
+DEFAULT_COLUMN = ColumnProperties()
 
 
 @dataclass(frozen=True)
@@ -64,8 +87,17 @@ class Cell:
 
 
 EMPTY_CELL = Cell()
-Edit = tuple[Address, dict[Address, Cell], dict[Address, Cell]]
-SheetState = tuple[dict[Address, str], dict[Address, CellProperties], dict[Address, EmbeddedImage]]
+SheetState = tuple[dict[Address, str], dict[Address, CellProperties], dict[Address, EmbeddedImage],
+                   dict[int, ColumnProperties]]
+
+
+@dataclass
+class Changes:
+    cells: dict[Address, Cell] = field(default_factory=dict)
+    columns: dict[int, ColumnProperties] = field(default_factory=dict)
+
+
+Edit = tuple[Address, Changes, Changes]
 
 
 def normalized(text: str) -> str:
@@ -75,12 +107,14 @@ def normalized(text: str) -> str:
 class Sheet:
     def __init__(self, cells: dict[Address, str] | None = None, path: Path | None = None,
                  properties: dict[Address, CellProperties] | None = None,
-                 images: dict[Address, EmbeddedImage] | None = None):
+                 images: dict[Address, EmbeddedImage] | None = None,
+                 columns: dict[int, ColumnProperties] | None = None):
         self.cells = {address: normalized(text) for address, text in (cells or {}).items() if text}
         self.path = path
         self.source = path
         self.properties = {address: style for address, style in (properties or {}).items() if style != DEFAULT_PROPERTIES}
         self.images = dict(images or {})
+        self.columns = {c: props for c, props in (columns or {}).items() if props != DEFAULT_COLUMN}
         self.saved: SheetState | None = self.snapshot()
         self.cache: dict[Address, Value] = {}
         self.revision = 0
@@ -89,10 +123,20 @@ class Sheet:
 
     @property
     def dirty(self) -> bool:
-        return self.saved != (self.cells, self.properties, self.images)
+        return self.saved != (self.cells, self.properties, self.images, self.columns)
 
     def snapshot(self) -> SheetState:
-        return self.cells.copy(), self.properties.copy(), self.images.copy()
+        return self.cells.copy(), self.properties.copy(), self.images.copy(), self.columns.copy()
+
+    def column(self, index: int) -> ColumnProperties:
+        return self.columns.get(index, DEFAULT_COLUMN)
+
+    def display_properties(self, address: Address) -> CellProperties:
+        props = self.properties.get(address, DEFAULT_PROPERTIES)
+        number = self.column(address[1]).number
+        if number != "general" and props.number == "general":
+            return replace(props, number=number)
+        return props
 
     def raw(self, address: Address) -> str:
         return self.cells.get(address, "")
@@ -119,17 +163,23 @@ class Sheet:
         draft.cells = self.cells.copy()
         draft.properties = self.properties.copy()
         draft.images = self.images.copy()
+        draft.columns = self.columns.copy()
         draft.cache = {}
         draft.undo_stack = self.undo_stack.copy()
         draft.redo_stack = self.redo_stack.copy()
-        draft._write_cells({address: replace(self.cell(address), raw=normalized(text))})
+        draft._write(Changes({address: replace(self.cell(address), raw=normalized(text))}))
         return draft
 
     def edit(self, address: Address, text: str):
         self.edit_cells({address: text}, address)
 
-    def _write_cells(self, changes: dict[Address, Cell]):
-        for address, cell in changes.items():
+    def _write(self, changes: Changes):
+        for index, props in changes.columns.items():
+            if props == DEFAULT_COLUMN:
+                self.columns.pop(index, None)
+            else:
+                self.columns[index] = props
+        for address, cell in changes.cells.items():
             if self.raw(address) != cell.raw:
                 if cell.raw:
                     self.cells[address] = cell.raw
@@ -149,17 +199,33 @@ class Sheet:
     def edit_cells(self, changes: Mapping[Address, str], focus: Address):
         self.edit_data({address: replace(self.cell(address), raw=text) for address, text in changes.items()}, focus)
 
-    def edit_data(self, changes: dict[Address, Cell], focus: Address):
-        before, after = {}, {}
+    def edit_columns(self, columns: dict[int, ColumnProperties], focus: Address, *, reset_numbers: bool = False):
+        # Changing a column's number format replaces earlier cell overrides in one undo step.
+        changed = {c for c, props in columns.items() if reset_numbers or props.number != self.column(c).number}
+        edits = {}
+        if changed:
+            for address, props in self.properties.items():
+                if address[1] in changed and props.number != "general":
+                    edits[address] = replace(self.cell(address), properties=replace(props, number="general"))
+        self.edit_data(edits, focus, columns=columns)
+
+    def edit_data(self, changes: dict[Address, Cell], focus: Address, *,
+                  columns: dict[int, ColumnProperties] | None = None):
+        before, after = Changes(), Changes()
+        for index, props in (columns or {}).items():
+            if not 0 <= index < COLUMNS:
+                raise ValueError("Column outside the sheet.")
+            if props != self.column(index):
+                before.columns[index], after.columns[index] = self.column(index), props
         for address, cell in changes.items():
             old = self.cell(address)
             raw = normalized(cell.raw)
             if raw != cell.raw:
                 cell = replace(cell, raw=raw)
             if cell != old:
-                before[address], after[address] = old, cell
-        if after:
-            self._write_cells(after)
+                before.cells[address], after.cells[address] = old, cell
+        if after.cells or after.columns:
+            self._write(after)
             self.undo_stack.append((focus, before, after))
             if len(self.undo_stack) > 300:
                 del self.undo_stack[0]
@@ -169,7 +235,7 @@ class Sheet:
         if self.undo_stack:
             edit = self.undo_stack.pop()
             self.redo_stack.append(edit)
-            self._write_cells(edit[1])
+            self._write(edit[1])
             return edit[0]
         return None
 
@@ -177,7 +243,7 @@ class Sheet:
         if self.redo_stack:
             edit = self.redo_stack.pop()
             self.undo_stack.append(edit)
-            self._write_cells(edit[2])
+            self._write(edit[2])
             return edit[0]
         return None
 
@@ -228,8 +294,12 @@ class Sheet:
         version = 2 if self.properties else 1
         if self.images or any(props.strike for props in self.properties.values()):
             version = 3
+        if self.columns:
+            version = 4
         data = {"format": "supersheet", "version": version,
                 "cells": {cell_name(address): value for address, value in sorted(self.cells.items())}}
+        if self.columns:
+            data["columns"] = {column_name(c): asdict(props) for c, props in sorted(self.columns.items())}
         if self.properties:
             data["properties"] = {cell_name(address): {key: value for key, value in asdict(props).items()
                                                       if key != "strike" or value}
@@ -265,6 +335,12 @@ class Sheet:
                          '.underline{text-decoration:underline}.strike{text-decoration:line-through}'
                          '.underline.strike{text-decoration:underline line-through}'
                          '.number{text-align:right}</style><table>')
+            if self.columns:
+                output.write("<colgroup>")
+                for column in range(last_column+1):
+                    width = self.column(column).width
+                    output.write(f'<col style="width:{width}ch">' if width else "<col>")
+                output.write("</colgroup>")
         writer = csv.writer(output)
         for row in range(last_row + 1):
             values = [self.value((row, column)) for column in range(last_column + 1)]
@@ -278,7 +354,7 @@ class Sheet:
             else:
                 output.write("<tr>")
                 for column, value in enumerate(values):
-                    props = self.properties.get((row, column), DEFAULT_PROPERTIES)
+                    props = self.display_properties((row, column))
                     style = props.style()
                     if isinstance(value, float):
                         label, style = props.format_number(value), style + " number"
@@ -288,7 +364,11 @@ class Sheet:
                     image = self.images.get((row, column))
                     if image is not None:
                         safe += image.html()
-                    output.write(f'<td class="{style}">{safe}</td>' if style else f"<td>{safe}</td>")
+                    alignment = self.column(column).alignment
+                    attrs = f' class="{style}"' if style else ""
+                    if alignment != "auto":
+                        attrs += f' style="text-align:{alignment}"'
+                    output.write(f"<td{attrs}>{safe}</td>")
                 output.write("</tr>\n")
         if kind == ".html":
             output.write("</table></html>")
@@ -318,7 +398,7 @@ def load_sheet(path: Path) -> Sheet:
         raise ValueError("Open a .ssheet or .csv file.")
     data = json.loads(path.read_text(encoding="utf-8-sig"))
     if (not isinstance(data, dict) or data.get("format") != "supersheet"
-            or type(data.get("version")) is not int or data["version"] not in (1, 2, 3)
+            or type(data.get("version")) is not int or data["version"] not in (1, 2, 3, 4)
             or not isinstance(data.get("cells"), dict)):
         raise ValueError("This is not a supported SuperSheet file.")
     cells = {}
@@ -358,7 +438,19 @@ def load_sheet(path: Path) -> Sheet:
         except (FormulaError, TypeError, ValueError) as exc:
             raise ValueError(f"Invalid cell image at {name!r}. {exc}") from exc
         images[address] = image
-    sheet = Sheet(cells, None if backup else path, properties, images)
+    columns = {}
+    values = data.get("columns", {})
+    if not isinstance(values, dict):
+        raise ValueError("Invalid columns.")
+    for name, value in values.items():
+        try:
+            column = parse_address(name + "1")[1]
+            if name.upper() != column_name(column) or column in columns or not isinstance(value, dict):
+                raise ValueError("Invalid or duplicate column.")
+            columns[column] = ColumnProperties(**value)
+        except (FormulaError, TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid column properties at {name!r}.") from exc
+    sheet = Sheet(cells, None if backup else path, properties, images, columns)
     if backup:
         sheet.saved = None
         sheet.source = path

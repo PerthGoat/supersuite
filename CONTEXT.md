@@ -22,6 +22,10 @@ SuperWrite bulk replacement copies spans in one pass and remaps bookmarks and ob
 
 In SuperSheet, click or drag on the grid to insert references into the active formula draft. The edit address stays fixed. While dragging, the formula bar updates the reference in place. Releasing over a valid target finalizes one formula-bar undo step. Releasing over an incompatible grid target restores the draft. Column and row headers produce references such as `B:D` and `2:4`, which aggregates resolve using the sheet limits and the same sparse evaluation as rectangular ranges. Without a formula edit, the same grid gestures select cells, rows, or columns.
 
+SuperSheet stores sparse column widths, alignments and number formats in `Sheet.columns` (`supersheet/sheet.py`). Native saves and recovery use version 4 when column settings are present. Older sheets keep their original defaults. Column settings stay with the column when moving cells. Cell-specific number formats override the column default until a column number format is applied. Cell and column changes share one undo history. CSV keeps calculated values, while HTML and trueRender use the display settings.
+
+In `supersheet/grid.py`, drag the divider in a column header to resize. A divider in a whole-column selection resizes the selected columns together on release. Other header gestures keep their selection and formula behavior. Format > Columns (F9) edits the columns intersecting the selection, including future rows. `supersheet/columns.py` handles the dialog and AutoFit. Insert > AutoSum writes a SUM formula in a free cell. Range statistics count filled cells and summarize numeric values.
+
 ## Verification
 
 Activate the environment containing the development dependencies before running `python -m unittest discover -s tests` and `python -m pyright`. Pyright uses the active interpreter. Use the same interpreter for Pylance. Editor tests exercise prompt_toolkit with pipe input and dummy output. Check the rendered terminal with both pointer and keyboard for interaction changes.
