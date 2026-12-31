@@ -14,6 +14,7 @@ from re import Match
 from typing import cast
 
 from prompt_toolkit import Application
+from prompt_toolkit.clipboard import ClipboardData
 from prompt_toolkit.document import Document
 from prompt_toolkit.filters import Condition
 from prompt_toolkit.formatted_text import StyleAndTextTuples
@@ -33,6 +34,7 @@ from terminal_ui import (FILE_SHORTCUTS, MENU_ACCELERATORS, MENU_HELP, SPECIAL_C
                          replacement_message, search_form, select_buffer_text, title_line)
 from true_render import InlineRender, Scene, open_view
 
+from .clipboard import CellBlock, SheetClipboard
 from .columns import column_dialog, column_label, fitted_columns
 from .formulas import COLUMNS, ROWS, Address, Bounds, CellError, FormulaError, cell_name, column_name, parse_address, range_name
 from .grid import Axis, Grid, selection_bounds, value_text, visible_text
@@ -101,13 +103,6 @@ class SheetTab:
     axis: Axis | None = None
 
 
-@dataclass(frozen=True)
-class CellBlock:
-    height: int
-    width: int
-    cells: dict[Address, Cell]
-
-
 class SuperSheet:
     def __init__(self, sheet: Sheet | None = None, *, config_dir: Path | None = None,
                  input: Input | None = None, output: Output | None = None):
@@ -116,7 +111,7 @@ class SuperSheet:
         self.recovery = RecoveryStore(config_dir or Path.home() / ".supersheet", ".ssheet")
         self.search = ("", False, False)
         self.last_match: tuple[Sheet, int, Address, tuple[str, bool, bool], int] | None = None
-        self.clipboard: CellBlock | None = None
+        self._clipboard = SheetClipboard(system=input is None)
         self.grid = Grid(lambda: self.sheet, self.select_grid_range, self.move,
                          preview_drag=self.preview_grid_range, resize=self.resize_column)
         self.summary_key = None
@@ -153,7 +148,7 @@ class SuperSheet:
         self.root = FloatContainer(HSplit([title_line(self.header), self.menus], style="class:workspace"), floats=[])
         self.app: Application[None] = Application(
             layout=SuiteLayout(self.root, focused_element=grid_window), key_bindings=self.bindings(),
-            full_screen=True, mouse_support=True, style=THEME, input=input,
+            full_screen=True, mouse_support=True, style=THEME, input=input, clipboard=self._clipboard,
             output=output if output is not None else create_terminal_output(),
             after_render=refresh_terminal_background,
         )
@@ -567,24 +562,46 @@ class SuperSheet:
         self.sheet.edit_cells({address: "" for address in addresses if address in self.sheet.cells}, self.grid.cursor)
         self.message = ""
 
+    @property
+    def clipboard(self) -> CellBlock | None:
+        data = self._clipboard.data
+        return data if isinstance(data, CellBlock) else None
+
     def copy(self, cut: bool = False):
         if self.editing:
             copy_buffer_text(self.app, self.field.buffer, cut=cut)
             return
         top, left, bottom, right = self.grid.bounds
         addresses = self.sheet.occupied_in((top, left, bottom, right))
-        self.clipboard = CellBlock(bottom-top+1, right-left+1,
-                                   {(r-top, c-left): self.sheet.cell((r, c)) for r, c in addresses})
+        block = CellBlock(bottom-top+1, right-left+1,
+                          {(r-top, c-left): self.sheet.cell((r, c)) for r, c in addresses})
+        self.app.clipboard.set_data(block)
         if cut:
             self.sheet.edit_data(dict.fromkeys(addresses, Cell()), self.grid.cursor)
         self.message = f"{'Cut' if cut else 'Copied'} {cell_name((top, left))}:{cell_name((bottom, right))}"
+        if self._clipboard.local_only:
+            self.message += " (SuperSheet clipboard only)"
 
     def paste_clipboard(self):
+        self.paste_data(self.app.clipboard.get_data())
+
+    def paste_terminal(self, text: str):
+        self.paste_data(self._clipboard.receive(text))
+
+    def paste_data(self, data: ClipboardData):
         if self.editing:
-            if text := self.app.clipboard.get_data().text:
-                replace_buffer_selection(self.field.buffer, text)
-        elif self.clipboard is not None:
-            self.paste(self.clipboard)
+            if data.text:
+                replace_buffer_selection(self.field.buffer, data.text)
+        elif isinstance(data, CellBlock):
+            self.paste(data)
+        elif "\t" in data.text:
+            try:
+                rows = csv.reader(StringIO(data.text, newline=""), delimiter="\t", strict=True)
+                self.paste([[Cell(raw) for raw in row] for row in rows])
+            except csv.Error as exc:
+                self.report(f"Invalid tab-separated data: {exc}")
+        elif data.text:
+            self.begin_edit(data.text)
 
     def paste(self, data: CellBlock | list[list[Cell]]):
         if not data:
@@ -604,16 +621,6 @@ class SuperSheet:
             changes = {(top+r, left+c): cell for r, row in enumerate(data) for c, cell in enumerate(row)}
         self.sheet.edit_data(changes, (top, left))
         self.report(f"Pasted into {cell_name((top, left))}")
-
-    def paste_terminal(self, text: str):
-        if "\t" not in text:
-            self.begin_edit(text)
-            return
-        try:
-            rows = csv.reader(StringIO(text, newline=""), delimiter="\t", strict=True)
-            self.paste([[Cell(raw) for raw in row] for row in rows])
-        except csv.Error as exc:
-            self.report(f"Invalid tab-separated data: {exc}")
 
     def match(self) -> tuple[Address, Match[str]] | None:
         pattern = literal_pattern(*self.search)

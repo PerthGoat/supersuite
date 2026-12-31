@@ -26,6 +26,8 @@ SuperSheet stores sparse column widths, alignments and number formats in `Sheet.
 
 In `supersheet/grid.py`, drag the divider in a column header to resize. A divider in a whole-column selection resizes the selected columns together on release. Other header gestures keep their selection and formula behavior. Format > Columns (F9) edits the columns intersecting the selection, including future rows. `supersheet/columns.py` handles the dialog and AutoFit. Insert > AutoSum writes a SUM formula in a free cell. Range statistics count filled cells and summarize numeric values.
 
+SuperSheet uses one prompt_toolkit clipboard for the grid and formula bar (`supersheet/clipboard.py`). A `CellBlock` retains the sparse rectangle and publishes raw cell text as quoted tab-separated rows through pyperclip. Matching terminal paste events reuse the block after newline normalization, preserving blank cells, formulas, notes, styles and images. A failed desktop write keeps the latest cut available locally. Tests with injected input use the in-memory clipboard.
+
 ## Verification
 
 Activate the environment containing the development dependencies before running `python -m unittest discover -s tests` and `python -m pyright`. Pyright uses the active interpreter. Use the same interpreter for Pylance. Editor tests exercise prompt_toolkit with pipe input and dummy output. Check the rendered terminal with both pointer and keyboard for interaction changes.

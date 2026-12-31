@@ -1,9 +1,11 @@
 import asyncio
 import csv
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from PIL import Image
 from prompt_toolkit.data_structures import Size
@@ -12,6 +14,7 @@ from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.utils import get_cwidth
 
 from supersheet.app import SuperSheet
+from supersheet.clipboard import CellBlock, SheetClipboard
 from supersheet.columns import fitted_columns
 from supersheet.formulas import CellError, cell_name, parse_address
 from supersheet.grid import GUTTER, Grid
@@ -21,6 +24,33 @@ from superwrite.objects import DocumentObject, EmbeddedImage, import_image, obje
 
 
 class SheetTests(unittest.TestCase):
+    def test_desktop_clipboard_tracks_latest_range_and_external_replacement(self):
+        clipboard = SheetClipboard(system=True)
+        block = CellBlock(2, 3, {(0, 0): Cell("雪\t1"), (0, 2): Cell('two "quotes"'),
+                                 (1, 1): Cell("line\nbreak")})
+        expected = '"雪\t1"\t\t"two ""quotes"""\n\t"line\nbreak"\t'
+        with patch("supersheet.clipboard.pyperclip.copy") as copy, patch("supersheet.clipboard.pyperclip.paste") as paste:
+            clipboard.set_text("previous")
+            clipboard.set_data(block)
+            copy.assert_called_with(expected.replace("\n", os.linesep))
+            paste.return_value = expected.replace("\n", "\r\n")
+            self.assertIs(clipboard.get_data(), block)
+            paste.return_value = "fresh\ttext"
+            self.assertEqual(clipboard.get_data().text, "fresh\ttext")
+            self.assertNotIsInstance(clipboard.get_data(), CellBlock)
+
+    def test_unavailable_desktop_cannot_restore_stale_clipboard_after_cut(self):
+        clipboard = SheetClipboard(system=True)
+        block = CellBlock(10000, 1, {(0, 0): Cell("first"), (9999, 0): Cell("last")})
+        with patch("supersheet.clipboard.pyperclip.copy", side_effect=OSError("busy")), \
+                patch("supersheet.clipboard.pyperclip.paste", return_value="stale") as paste:
+            clipboard.set_data(block)
+            self.assertIs(clipboard.get_data(), block)
+            self.assertTrue(clipboard.local_only)
+            paste.assert_not_called()
+        self.assertEqual(block.text, "first" + "\n"*9999 + "last")
+        self.assertEqual(len(block.cells), 2)
+
     def test_column_formats_are_sparse_undoable_and_persisted(self):
         original = CellProperties(number="percent", bold=True, note="Keep this")
         sheet = Sheet({(0, 0): "=3/4"}, properties={(0, 0): original})
@@ -531,6 +561,48 @@ class SuperSheetTests(unittest.IsolatedAsyncioTestCase):
         await self.wait_for(lambda: "A1 at character 1" in self.rendered_text())
         self.pipe.send_text("\x1bOR")
         await self.wait_for(lambda: "A1 at character 7" in self.rendered_text())
+
+    async def test_multi_cell_cut_replaces_both_previous_clipboards(self):
+        editor = self.editor
+        sheet = Sheet({(0, 0): "old", (1, 0): "Pens", (1, 1): "=2+3", (2, 0): "Paper", (5, 3): "clear"},
+                      properties={(1, 1): CellProperties(bold=True, note="keep")})
+        editor.replace_sheet(sheet)
+        before = sheet.snapshot()
+        self.pipe.send_text("\x03\x1bOQ\x01\x03\x1b")  # Copy A1, then copy its text in the formula bar.
+        await self.wait_for(lambda: not editor.editing and editor.app.clipboard.get_data().text == "old")
+        self.mouse(1, 0)
+        self.mouse(2, 1, release=True)
+        await self.wait_for(lambda: editor.grid.bounds == (1, 0, 2, 1))
+        self.pipe.send_text("\x18")
+        await self.wait_for(lambda: "Cut A2:B3" in self.rendered_text())
+        self.assertEqual(sheet.occupied(), {(0, 0), (5, 3)})
+        text = "Pens\t=2+3\nPaper\t"
+        self.assertEqual(editor.app.clipboard.get_data().text, text)
+        self.click(4, 2)
+        self.pipe.send_text("\x16")
+        await self.wait_for(lambda: sheet.raw((4, 2)) == "Pens")
+        self.assertEqual(sheet.cell((4, 3)), Cell("=2+3", CellProperties(bold=True, note="keep")))
+        self.assertEqual(sheet.raw((5, 2)), "Paper")
+        self.assertEqual(sheet.cell((5, 3)), Cell())
+        self.pipe.send_text("\x1a\x1a")
+        await self.wait_for(lambda: sheet.snapshot() == before)
+        self.pipe.send_text("\x1bOQ\x01\x16")
+        await self.wait_for(lambda: editor.field.text == text)
+
+    async def test_terminal_echo_of_cut_preserves_rich_single_column_and_external_paste(self):
+        editor = self.editor
+        styled = Cell("one", CellProperties(italic=True, note="metadata"))
+        editor.sheet.edit_data({(0, 0): styled, (1, 0): Cell("two")}, (0, 0))
+        editor.select((1, 0), extend=True)
+        editor.copy(cut=True)
+        editor.select((0, 2))
+        self.pipe.send_text("\x1b[200~one\r\ntwo\x1b[201~")
+        await self.wait_for(lambda: editor.sheet.raw((1, 2)) == "two")
+        self.assertEqual(editor.sheet.cell((0, 2)), styled)
+        self.assertFalse(editor.editing)
+        self.pipe.send_text("\x1b[200~fresh\tdata\r\n3\t4\x1b[201~")
+        await self.wait_for(lambda: editor.sheet.raw((1, 3)) == "4")
+        self.assertEqual(editor.sheet.cell((0, 2)), Cell("fresh"))
 
     async def test_recovered_sheet_stays_unsaved_and_preserves_original(self):
         original = self.config / "original.ssheet"
