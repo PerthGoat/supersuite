@@ -1,4 +1,4 @@
-"""Atomic file replacement for SuperSuite apps."""
+"""Atomic file replacement, recent files and recovery for SuperSuite apps."""
 import asyncio
 import json
 import os
@@ -33,6 +33,45 @@ def atomic_write(path: Path | str, payload: bytes, backup: bool = False) -> Path
         if temp is not None:
             temp.unlink(missing_ok=True)
     return path
+
+
+class RecentFiles:
+    limit = 8
+
+    def __init__(self, config_dir: Path):
+        self.path = config_dir.expanduser() / "recent.json"
+        self.paths = self._read()
+
+    def _read(self) -> list[Path]:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            return []
+        if not isinstance(data, list):
+            return []
+        paths: list[Path] = []
+        for name in data:
+            if isinstance(name, str) and "\0" not in name:
+                path = Path(name)
+                if path.is_absolute() and path not in paths:
+                    paths.append(path)
+                    if len(paths) == self.limit:
+                        break
+        return paths
+
+    def remember(self, paths: Iterable[Path]):
+        opened = list(dict.fromkeys(reversed(list(paths))))
+        if not opened:
+            return
+        # Merge the latest saved list so another instance's opens remain visible.
+        previous = self._read()
+        self.paths = list(dict.fromkeys([*opened, *previous, *self.paths]))[:self.limit]
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write(self.path, json.dumps([str(path) for path in self.paths], indent=2).encode("utf-8") + b"\n")
+        except (OSError, ValueError):
+            # Keep session history when the settings directory can't be written.
+            pass
 
 
 @dataclass

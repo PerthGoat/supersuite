@@ -32,7 +32,7 @@ from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import Button, Dialog, Label, RadioList, TextArea
 
 from suite_files import RecoveryStore
-from terminal_ui import (FILE_SHORTCUTS, MENU_ACCELERATORS, MENU_HELP, SPECIAL_CHARACTERS, TEXT_CASES, SuiteLayout,
+from terminal_ui import (FILE_SHORTCUTS, MENU_ACCELERATORS, MENU_HELP, SPECIAL_CHARACTERS, TEXT_CASES, RecentMenu, SuiteLayout,
                          SuiteMenu, action_text, create_terminal_output, editor_tabs, editor_theme,
                          editor_title, form_buttons, menu_item, refresh_terminal_background, replacement_message, title_line)
 from true_render import InlineRender, Scene
@@ -287,6 +287,7 @@ class SuperWrite:
         self.config_dir = Path(config_dir) if config_dir is not None else default_config_dir()
         self.config_dir.mkdir(parents=True, exist_ok=True)
         self.recovery = RecoveryStore(self.config_dir, ".twp")
+        self.recent_menu = RecentMenu(self.config_dir, lambda path: self.start(self.open, path))
         self.macros = {}
         try:
             self.macros = json.loads((self.config_dir / "macros.json").read_text(encoding="utf-8"))
@@ -556,7 +557,7 @@ class SuperWrite:
             return menu_item(label, lambda: self.start(fn, *args), key)
         return {
             "File": [item("New", self.new, key=FILE_SHORTCUTS["new"]), item("New from template…", self.template),
-                item("Open…", self.open, key=FILE_SHORTCUTS["open"]), item("Insert file…", self.insert_file),
+                item("Open…", self.open, key=FILE_SHORTCUTS["open"]), self.recent_menu, item("Insert file…", self.insert_file),
                 item("Save", self.save, key=FILE_SHORTCUTS["save"]), item("Save as…", self.save, True, key=FILE_SHORTCUTS["save_as"]),
                 item("Export…", self.export), item("Print preview", self.preview, key="c-p"),
                 item("Recover autosave…", self.recover), item("Close", self.close, key=FILE_SHORTCUTS["close"]), item("Exit", self.quit, key=FILE_SHORTCUTS["quit"])],
@@ -1127,18 +1128,22 @@ class SuperWrite:
             doc._saved = None
         self.switch(len(self.documents)-1)
 
-    async def open(self):
-        result = await self.form("Open document", [("File path", "")], "Open .twp, .docx or UTF-8 .txt/.md. Tab completes paths.")
-        if result:
+    async def open(self, path: Path | None = None):
+        if path is None:
+            result = await self.form("Open document", [("File path", "")], "Open .twp, .docx or UTF-8 .txt/.md. Tab completes paths.")
+            if result is None:
+                return
             path = Path(result[1][0]).expanduser().resolve()
-            for index, doc in enumerate(self.documents):
-                if doc.path == path:
-                    self.switch(index)
-                    return
+        for index, doc in enumerate(self.documents):
+            if doc.path == path:
+                self.switch(index)
+                break
+        else:
             doc = load_document(path)
             self.documents.append(doc)
             self.switch(len(self.documents)-1)
-            self.notify(f"Opened {path.name}")
+        self.recent_menu.remember(path)
+        self.notify(f"Opened {path.name}")
 
     async def insert_file(self):
         result = await self.form("Insert file", [("File path", "")])
@@ -1700,6 +1705,8 @@ class SuperWrite:
             self.replaying = False
 
     def run(self):
+        self.recent_menu.remember(*(doc.path for doc in self.documents if doc.path is not None))
+
         def ready():
             self.app.create_background_task(self.recovery.run(self.autosave_once, self.notify))
             count = len(self.recovery.entries())

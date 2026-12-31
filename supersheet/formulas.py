@@ -97,6 +97,39 @@ def parse_range(first: str, last: str) -> Bounds:
     return top, left, bottom, right
 
 
+def reference_spans(text: str) -> Iterator[tuple[int, int, Bounds]]:
+    """Yield the source span and sheet bounds of each reference in a formula draft."""
+    if not text.startswith("="):
+        return
+    tokens = list(TOKEN.finditer(text, 1))
+    index = 0
+    while index < len(tokens):
+        first = last = tokens[index]
+        index += 1
+        try:
+            if index < len(tokens) and tokens[index][0] == ":":
+                index += 1
+                if index == len(tokens):
+                    continue
+                last = tokens[index]
+                index += 1
+                bounds = parse_range(first[0], last[0])
+            elif REFERENCE.fullmatch(first[0]):
+                row, column = _parse_address(first[0], anchored=True)
+                bounds = row, column, row, column
+            else:
+                continue
+        except FormulaError:
+            continue
+        yield first.start(), last.end(), bounds
+
+
+def nearest_cell(address: Address, bounds: Bounds) -> Address:
+    row, column = address
+    top, left, bottom, right = bounds
+    return max(top, min(bottom, row)), max(left, min(right, column))
+
+
 def shifted_formula(raw: str, rows: int, columns: int) -> str:
     """Translate references by the distance from the original formula cell."""
     if not raw.startswith("=") or not (rows or columns):

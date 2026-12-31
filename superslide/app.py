@@ -26,7 +26,7 @@ from prompt_toolkit.widgets import TextArea
 
 from suite_files import RecoveryStore
 from superwrite.model import TextStyle
-from terminal_ui import (FILE_SHORTCUTS, MENU_ACCELERATORS, MENU_HELP, SPECIAL_CHARACTERS, TEXT_CASES, SuiteDialogs,
+from terminal_ui import (FILE_SHORTCUTS, MENU_ACCELERATORS, MENU_HELP, SPECIAL_CHARACTERS, TEXT_CASES, RecentMenu, SuiteDialogs,
                          SuiteLayout, SuiteMenu, action_text, check_spelling, clip_cells,
                          copy_buffer_text, create_terminal_output, editor_tabs, editor_theme, editor_title,
                          literal_pattern, menu_item, refresh_terminal_background, replace_buffer_selection,
@@ -61,6 +61,7 @@ class SuperSlide:
         self.decks = [Deck(list(slides) if slides else [Slide()], path)]
         self.active = 0
         self.recovery = RecoveryStore(config_dir or Path.home() / ".superslide", ".sslide")
+        self.recent_menu = RecentMenu(self.recovery.directory.parent, lambda path: self.start(lambda: self.open_deck(path=path)))
         self.search = ("", False, False)
         self.presenting = False
         self.busy = False
@@ -532,26 +533,31 @@ class SuperSlide:
             self.set_deck([Slide()], None)
             self.message = "New deck"
 
-    async def open_deck(self, new_tab: bool = False):
-        value = await self.ask("Open deck", "File path (.sslide, .txt or .md)", ("Open", "Cancel"), path="")
-        if value:
+    async def open_deck(self, new_tab: bool = False, *, path: Path | None = None):
+        if path is None:
+            value = await self.ask("Open deck", "File path (.sslide, .txt or .md)", ("Open", "Cancel"), path="")
+            if not value:
+                return
             path = Path(value).expanduser().resolve()
-            for index, deck in enumerate(self.decks):
-                if deck.path == path and (new_tab or index != self.active):
-                    self.switch_deck(index)
-                    return
-            slides = load_deck(path)
-            saved = self.deck.saved
-            if new_tab:
-                self.add_deck(Deck(slides, path))
-                self.message = f"Opened {path.name}"
-            elif await self.confirm_changes():
-                current = self.deck.saved
-                if current is not None and current is not saved and self.path == path:
-                    slides = current.copy()
-                self.recovery.clear(self.deck.recovery)
-                self.set_deck(slides, path)
-                self.message = f"Opened {path.name}"
+        for index, deck in enumerate(self.decks):
+            if deck.path == path and (new_tab or index != self.active):
+                self.switch_deck(index)
+                self.recent_menu.remember(path)
+                return
+        slides = load_deck(path)
+        saved = self.deck.saved
+        if new_tab:
+            self.add_deck(Deck(slides, path))
+        elif await self.confirm_changes():
+            current = self.deck.saved
+            if current is not None and current is not saved and self.path == path:
+                slides = current.copy()
+            self.recovery.clear(self.deck.recovery)
+            self.set_deck(slides, path)
+        else:
+            return
+        self.recent_menu.remember(path)
+        self.message = f"Opened {path.name}"
 
     async def close_deck(self):
         if await self.confirm_changes():
@@ -622,6 +628,8 @@ class SuperSlide:
             self.message = "Recovered deck. Save it to keep your changes."
 
     def run(self, present: bool = False):
+        self.recent_menu.remember(*(deck.path for deck in self.decks if deck.path is not None))
+
         def ready():
             self.app.create_background_task(self.recovery.run(self.autosave_once, self.report))
             if self.recovery.entries():
@@ -729,6 +737,7 @@ class SuperSlide:
         return {
             "File": [dialog("New", self.new_deck, FILE_SHORTCUTS["new"]),
                      dialog("New from template…", self.template), dialog("Open…", self.open_deck, FILE_SHORTCUTS["open"]),
+                     self.recent_menu,
                      dialog("Save", self.save, FILE_SHORTCUTS["save"]),
                      dialog("Save as…", lambda: self.save(save_as=True), FILE_SHORTCUTS["save_as"]),
                      dialog("Export…", self.export), menu_item("Print preview", self.preview_deck, "c-p"),

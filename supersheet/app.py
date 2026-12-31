@@ -27,7 +27,7 @@ from prompt_toolkit.output import Output
 from prompt_toolkit.widgets import TextArea
 
 from suite_files import Recovery, RecoveryStore
-from terminal_ui import (FILE_SHORTCUTS, MENU_ACCELERATORS, MENU_HELP, SPECIAL_CHARACTERS, TEXT_CASES, SuiteDialogs,
+from terminal_ui import (FILE_SHORTCUTS, MENU_ACCELERATORS, MENU_HELP, SPECIAL_CHARACTERS, TEXT_CASES, RecentMenu, SuiteDialogs,
                          SuiteLayout, SuiteMenu, action_text, check_spelling, clip_cells,
                          copy_buffer_text, create_terminal_output, editor_tabs, editor_theme, editor_title,
                          literal_pattern, menu_item, refresh_terminal_background, replace_buffer_selection,
@@ -36,7 +36,8 @@ from true_render import InlineRender, Scene, open_view
 
 from .clipboard import CellBlock, SheetClipboard
 from .columns import column_dialog, column_label, fitted_columns
-from .formulas import COLUMNS, ROWS, Address, Bounds, CellError, FormulaError, cell_name, column_name, parse_address, range_name
+from .formulas import (COLUMNS, ROWS, Address, Bounds, CellError, FormulaError, cell_name, column_name,
+                       parse_address, range_name, reference_spans)
 from .grid import Axis, Grid, selection_bounds, value_text, visible_text
 from .sheet import EMPTY_CELL, NUMBER_FORMATS, Cell, Sheet, load_sheet, normalized
 
@@ -44,6 +45,8 @@ THEME = editor_theme({
     "address": "bg:#9debdc #0d3338 bold",
     "formula": "bg:#1c3038 #d8edf0",
     "formula-edit": "bg:#304952 #ffffff",
+    "formula-link": "#f2bc70 underline",
+    "formula-reference": "bg:#f2bc70 #192a35 bold",
     "fx": "#8fd8c9 bold",
     "grid-axis": "bg:#243d46 #a8c7d0 bold",
     "grid-axis-active": "bg:#3c676c #e1fff8 bold",
@@ -51,6 +54,7 @@ THEME = editor_theme({
     "grid-odd": "bg:#223640 #edf6f8",
     "grid-active": "bg:#9debdc #0d3338 bold",
     "grid-selected": "bg:#375a5d #e1fff8",
+    "grid-reference": "bg:#76552f #fff1d9 bold",
     "grid-fill-preview": "bg:#5b4835 #fff1d9",
     "grid-fill-handle": "bg:#243d46 #f2bc70 bold",
     "grid-rule": "bg:#243d46 #4b656e",
@@ -89,6 +93,8 @@ HELP = (
     "While editing a formula, click a cell or drag across a range\n"
     "to insert its reference at the caret. Click or drag over row\n"
     "and column headers for references like 3:3 or A:C.\n"
+    "Click a reference in the formula bar to highlight its cells.\n"
+    "While editing, the highlight follows the caret or selection.\n"
     "Select a formula cell and drag its square handle to fill up,\n"
     "down, left or right, replacing the destination cells. In $A1, the\n"
     "column stays fixed. In A$1, the row stays fixed. $A$1 locks both.\n"
@@ -115,22 +121,26 @@ class SuperSheet:
         self.tabs = [SheetTab(sheet if sheet is not None else Sheet())]
         self.active = 0
         self.recovery = RecoveryStore(config_dir or Path.home() / ".supersheet", ".ssheet")
+        self.recent_menu = RecentMenu(self.recovery.directory.parent, lambda path: self.start(lambda: self.open_sheet(path=path)))
         self.search = ("", False, False)
         self.last_match: tuple[Sheet, int, Address, tuple[str, bool, bool], int] | None = None
         self._clipboard = SheetClipboard(system=input is None)
         self.grid = Grid(lambda: self.sheet, self.select_grid_range, self.move,
                          preview_drag=self.preview_grid_range, resize=self.resize_column,
                          fill=self.fill_from_handle,
-                         can_fill=lambda: not self.editing and self.editor_focused())
+                         can_fill=lambda: not self.editing and self.editor_focused(),
+                         inspect_refs=self.inspected_references)
         self.summary_key = None
         self.summary = ""
         self.editing = False
         self.busy = False
         self.message = ""
         self.field = TextArea(height=1, wrap_lines=False, style="class:formula-edit")
+        self.inspected_span: tuple[int, int] | None = None
         self.formula_drag: Document | None = None
         self.updating_formula_drag = False
         self.field.buffer.on_text_changed += lambda _: self.clear_formula_reference()
+        self.field.buffer.on_cursor_position_changed += lambda _: self.formula_cursor_moved()
         self.raster = InlineRender(self.raster_scene)
         self.raster_key = None
         self.raster_frame: Scene | None = None
@@ -188,7 +198,39 @@ class SuperSheet:
 
     def raw_text(self) -> StyleAndTextTuples:
         raw = visible_text(self.sheet.raw(self.grid.cursor))
-        return action_text(raw or " ", self.begin_edit)
+        fragments: StyleAndTextTuples = []
+        end = 0
+        for start, stop, _ in reference_spans(raw):
+            fragments.extend(action_text(raw[end:start], self.begin_edit))
+            span = start, stop
+            style = "class:formula-reference" if self.inspected_span == span else "class:formula-link"
+            fragments.extend(action_text(raw[start:stop], lambda span=span: self.inspect_reference(span), style))
+            end = stop
+        fragments.extend(action_text(raw[end:] or (" " if not raw else ""), self.begin_edit))
+        return fragments
+
+    def inspect_reference(self, span: tuple[int, int]):
+        if self.editor_focused():
+            self.inspected_span = span
+            self.grid.cancel_drag()
+            self.app.invalidate()
+
+    def inspected_references(self) -> tuple[Bounds, ...]:
+        if not self.editing:
+            if self.inspected_span is None:
+                return ()
+            return tuple(bounds for start, end, bounds in reference_spans(self.sheet.raw(self.grid.cursor))
+                         if (start, end) == self.inspected_span)
+        document = self.field.buffer.document
+        start, end = document.selection_range()
+        if start != end:
+            return tuple(bounds for left, right, bounds in reference_spans(document.text)
+                         if start < right and left < end)
+        return tuple(bounds for left, right, bounds in reference_spans(document.text) if left <= start <= right)
+
+    def formula_cursor_moved(self):
+        if not self.updating_formula_drag:
+            self.grid.reference = None
 
     def hints(self) -> str:
         if self.editing:
@@ -197,8 +239,10 @@ class SuperSheet:
             return "  Enter Commit   Esc Cancel   Alt+Enter New line   F10 Menus"
         if self.grid.fill_target is not None:
             return "  Release Fill   Esc Cancel"
+        if self.inspected_span is not None:
+            return "  Click another reference   F2 Edit   Esc Clear highlight"
         if self.grid.has_fill_handle:
-            return "  Drag ■ to fill   F2 Edit   Ctrl+D Fill down   Ctrl+R Fill right   F10 Menus"
+            return "  Click a formula reference   Drag ■ to fill   F2 Edit   F10 Menus"
         return "  Arrows Move   F2 Edit   Del Clear   F9 Columns   F10 Menus   Ctrl+Q Quit"
 
     def selection_summary(self) -> str:
@@ -226,6 +270,8 @@ class SuperSheet:
             return f"  Fill {range_name(bounds)}"
         if self.editing:
             return f"  Editing {cell_name(self.grid.cursor)}"
+        if self.inspected_span is not None and (refs := self.inspected_references()):
+            return f"  {cell_name(self.grid.cursor)}   │   Reference {range_name(refs[0])}"
         if self.message:
             return "  " + visible_text(self.message)
         top, left, bottom, right = self.grid.bounds
@@ -247,6 +293,7 @@ class SuperSheet:
         if not extend:
             self.grid.axis = None
         self.grid.clear_drag()
+        self.inspected_span = None
         self.grid.cursor = address
         self.last_match = None
         self.message = ""
@@ -321,6 +368,7 @@ class SuperSheet:
             return
         self.formula_drag = None
         self.grid.reference = None
+        self.inspected_span = None
         self.grid.clear_drag()
 
     def move(self, rows: int, columns: int, extend: bool = False):
@@ -433,14 +481,16 @@ class SuperSheet:
             self.replace_sheet(Sheet())
             self.message = "New sheet"
 
-    async def open_sheet(self, new_tab: bool = False):
-        value = await self.ask("Open sheet", "File path (.ssheet or .csv)", ("Open", "Cancel"), value="", path=True)
-        if not value:
-            return
-        path = Path(value).expanduser().resolve()
+    async def open_sheet(self, new_tab: bool = False, *, path: Path | None = None):
+        if path is None:
+            value = await self.ask("Open sheet", "File path (.ssheet or .csv)", ("Open", "Cancel"), value="", path=True)
+            if not value:
+                return
+            path = Path(value).expanduser().resolve()
         for index, tab in enumerate(self.tabs):
             if tab.sheet.source == path and (new_tab or index != self.active):
                 self.switch_sheet(index)
+                self.recent_menu.remember(path)
                 return
         loaded = load_sheet(path)
         saved = self.sheet.saved
@@ -453,6 +503,7 @@ class SuperSheet:
             self.replace_sheet(loaded)
         else:
             return
+        self.recent_menu.remember(path)
         self.message = f"Opened {path.name}" if loaded.path else f"Imported {path.name} • save as .ssheet"
 
     async def go_to(self):
@@ -551,6 +602,8 @@ class SuperSheet:
             self.message = "Recovered sheet. Save it to keep your changes."
 
     def run(self):
+        self.recent_menu.remember(*(tab.sheet.source for tab in self.tabs if tab.sheet.source is not None))
+
         def ready():
             self.app.create_background_task(self.recovery.run(self.autosave_once, self.report))
             if self.recovery.entries():
@@ -909,6 +962,7 @@ class SuperSheet:
         return {
             "File": [dialog("New", self.new_sheet, FILE_SHORTCUTS["new"]),
                      dialog("New from template…", self.template), dialog("Open…", self.open_sheet, FILE_SHORTCUTS["open"]),
+                     self.recent_menu,
                      dialog("Save", self.save, FILE_SHORTCUTS["save"]),
                      dialog("Save as…", lambda: self.save(save_as=True), FILE_SHORTCUTS["save_as"]),
                      dialog("Export…", self.export), menu_item("Print preview", self.preview, "c-p"),
@@ -962,10 +1016,11 @@ class SuperSheet:
         draft = self.field.text if self.editing else None
         cursor = self.grid.cursor
         bounds = self.grid.bounds
-        key = (self.sheet, self.sheet.revision, cursor, draft, bounds)
+        refs = self.inspected_references()
+        key = (self.sheet, self.sheet.revision, cursor, draft, bounds, refs)
         if self.raster_frame is None or key != self.raster_key:
             sheet = self.sheet.with_draft(cursor, draft) if draft is not None else self.sheet
-            self.raster_frame = sheet_scene(sheet, cursor, self.select_cell, bounds)
+            self.raster_frame = sheet_scene(sheet, cursor, self.select_cell, bounds, references=refs)
             self.raster_key = key
         return self.sheet, self.raster_frame
 
@@ -1057,6 +1112,10 @@ class SuperSheet:
         @keys.add("escape", filter=idle & Condition(lambda: self.grid.fill_target is not None), eager=True)
         def cancel_fill(event):
             self.grid.cancel_drag()
+
+        @keys.add("escape", filter=idle & Condition(lambda: self.inspected_span is not None))
+        def clear_inspection(event):
+            self.inspected_span = None
 
         @keys.add("c-a", filter=editing | modal)
         def select_text(event):

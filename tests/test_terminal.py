@@ -1,7 +1,10 @@
 import gc
 import io
+import json
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from weakref import ref
@@ -11,10 +14,39 @@ from prompt_toolkit.layout import Float, FloatContainer, Window
 from prompt_toolkit.layout.controls import FormattedTextControl
 from prompt_toolkit.output import ColorDepth, DummyOutput
 
-from terminal_ui import SuiteLayout, create_terminal_output, refresh_terminal_background
+from suite_files import RecentFiles
+from terminal_ui import RecentMenu, SuiteLayout, create_terminal_output, refresh_terminal_background
 
 
 class TerminalOutputTests(unittest.TestCase):
+    def test_recent_files_persist_order_and_limit_and_ignore_bad_settings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory)
+            recent = RecentFiles(config)
+            recent.path.write_text(json.dumps(["relative.twp", None, "\0", 1]), encoding="utf-8")
+            self.assertEqual(RecentFiles(config).paths, [])
+            paths = [config / f"file{i}.twp" for i in range(10)]
+            recent.remember(paths)
+            self.assertEqual(RecentFiles(config).paths, paths[:1:-1])
+            recent.remember([paths[5]])
+            self.assertEqual(RecentFiles(config).paths, [paths[5], *[p for p in paths[:1:-1] if p != paths[5]]])
+            recent.path.write_text("{invalid", encoding="utf-8")
+            self.assertEqual(RecentFiles(config).paths, [])
+
+    def test_recent_menu_disambiguates_matching_names(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory)
+            paths = [config / folder / "notes.txt" for folder in ("spring", "fall")]
+            opened = []
+            menu = RecentMenu(config, opened.append)
+            self.assertTrue(menu.children[0].disabled)
+            menu.remember(*paths)
+            self.assertNotEqual(menu.children[0].text, menu.children[1].text)
+            for item in menu.children:
+                assert item.handler is not None
+                item.handler()
+            self.assertEqual(opened, paths[::-1])
+
     def test_focus_history_releases_dismissed_dialog_windows(self):
         editor = Window(FormattedTextControl("Editor", focusable=True))
         popup = Window(FormattedTextControl("Dialog", focusable=True))

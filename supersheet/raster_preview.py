@@ -5,7 +5,7 @@ from collections.abc import Callable
 from superwrite.objects import decode_image
 from true_render import Raster, Scene, font
 
-from .formulas import Address, column_name
+from .formulas import Address, Bounds, column_name, nearest_cell
 from .grid import COLUMN, value_text
 from .sheet import Sheet
 
@@ -14,12 +14,15 @@ PAPER, INK, AXIS, RULE = "#f3f7f5", "#23434a", "#c3ddda", "#a8c2bf"
 
 
 def sheet_scene(sheet: Sheet, selected: Address, select: Callable[[Address], None] | None,
-                bounds: tuple[int, int, int, int] | None = None) -> Scene:
+                bounds: Bounds | None = None, *, references: tuple[Bounds, ...] = ()) -> Scene:
     row, column = selected
     selection_top, selection_left, selection_bottom, selection_right = bounds or (row, column, row, column)
     addresses = sheet.occupied()
     rows = max(8, selection_bottom+1, max((r+1 for r, _ in addresses), default=0))
     columns = max(4, selection_right+1, max((c+1 for _, c in addresses), default=0), max(sheet.columns, default=-1)+1)
+    for _, _, bottom, right in references:
+        rows = max(rows, bottom+1)
+        columns = max(columns, right+1)
     edges = [GUTTER]
     for c in range(columns):
         edges.append(edges[-1]+round(COL*(sheet.column(c).width or COLUMN)/COLUMN))
@@ -40,6 +43,9 @@ def sheet_scene(sheet: Sheet, selected: Address, select: Callable[[Address], Non
                          edges[selection_right+1], row_tops[selection_bottom+1]), "#d7efe7")
             canvas.rect((edges[column], row_tops[row], edges[column+1], row_tops[row+1]),
                         "#b9e6da", outline="#2b7b72")
+            for top, left, bottom, right in references:
+                canvas.rect((edges[left], row_tops[top], edges[right+1], row_tops[bottom+1]),
+                            "#f4d7a4", outline="#97622f")
         x, y, right, bottom = canvas.visible
         rule_width = max(1, canvas.pixel/3)
         first_row, last_row = max(0, bisect_right(row_tops, y)-1), min(rows, bisect_left(row_tops, bottom))
@@ -83,5 +89,6 @@ def sheet_scene(sheet: Sheet, selected: Address, select: Callable[[Address], Non
         if select is not None and GUTTER <= x < width and ROW <= y < height:
             select((bisect_right(row_tops, y)-1, bisect_right(edges, x)-1))
 
-    focus = ((edges[column]+edges[column+1])/2, row_tops[row]+ROW/2) if select is not None else None
+    focus_row, focus_col = nearest_cell(selected, references[0]) if references else selected
+    focus = ((edges[focus_col]+edges[focus_col+1])/2, row_tops[focus_row]+ROW/2) if select is not None else None
     return Scene(width, height, paint, PAPER, focus, hit if select is not None else None)

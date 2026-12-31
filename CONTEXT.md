@@ -10,6 +10,8 @@ Ctrl+N/O/S, F4, F7, and Ctrl+Q mean New, Open, Save, Save As, Close, and Exit in
 
 `SuiteDialogs` provides shared form behavior for SuperSheet and SuperSlide. SuperWrite has dialog features of its own, including the font picker and document/object focus restoration. `SuiteMenu.add_bindings` registers shortcuts directly from the specified menu groups. Keep mode-specific bindings with their editors. Prompt_toolkit checks the active modal area when dispatching mouse events. Stripping the underlying menu's handlers while drawing a dialog previously lost clicks just after dismissal. `SuiteLayout` prunes stale focus history. `true_render.py` supplies the inline split/full preview and modal snapshot.
 
+File > Open recent is a shared submenu (`terminal_ui.RecentMenu`). Each editor keeps up to eight successful opens in `recent.json` in its settings directory using `suite_files.RecentFiles`. Startup files are included and selecting an entry uses the editor's normal open flow. A write failure leaves the session list usable.
+
 ## Documents and images
 
 The native formats are `.twp`, `.ssheet`, and `.sslide`. `suite_files.py` handles atomic writes and recovery helpers. Full-screen editing state, undo history, and recovery are separate from exports. `superwrite/objects.py` owns image import and color ASCII rendering. SuperSheet attaches images to cells while retaining their values and formula behavior. SuperSlide displays its image below the text in the editor and presentation. Native files embed image data, trueRender paints bitmaps, and HTML exports keep the ASCII art. Older decks with images and without explicit dimensions still load.
@@ -29,6 +31,8 @@ In `supersheet/grid.py`, drag the divider in a column header to resize. A divide
 SuperSheet uses one prompt_toolkit clipboard for the grid and formula bar (`supersheet/clipboard.py`). A `CellBlock` retains the sparse rectangle and publishes raw cell text as quoted tab-separated rows through pyperclip. Matching terminal paste events reuse the block after newline normalization, preserving blank cells, formulas, notes, styles and images. A failed desktop write keeps the latest cut available locally. Tests with injected input use the in-memory clipboard.
 
 SuperSheet draws a square fill handle at the right edge of a selected formula cell (`supersheet/grid.py`). Dragging previews one row or column, with Esc to cancel. Edit > Fill down (Ctrl+D) and Fill right (Ctrl+R) extend the top row or left column of a selected cell range. `Sheet.fill` replaces the destinations in one undo batch. `supersheet/formulas.py` translates relative references and range endpoints, honors `$` anchors, and yields `#REF!` for references shifted off the sheet. These formulas are saved as ordinary cell text.
+
+Formula-bar clicks and edit selections highlight references using the formula lexer in `supersheet/formulas.py`. The terminal grid can temporarily reveal a distant reference while retaining the formula cell and its scroll position. trueRender also draws the reference highlight. Grid gestures during formula editing still insert references at the caret.
 
 ## Verification
 

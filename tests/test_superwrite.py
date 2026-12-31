@@ -255,6 +255,18 @@ class ApplicationTests(unittest.IsolatedAsyncioTestCase):
         self.pipe_context.__exit__(None, None, None)
         self.tmp.cleanup()
 
+    async def test_recent_document_opens_and_reuses_the_existing_tab(self):
+        editor = self.editor
+        path = Path(self.tmp.name).resolve() / "notes.txt"
+        path.write_text("Saved notes", encoding="utf-8")
+        await editor.open(path)
+        self.assertEqual(editor.recent_menu.recent.paths, [path])
+        editor.insert("new ")
+        editor.switch(0)
+        await editor.open(path)
+        self.assertEqual(len(editor.documents), 2)
+        self.assertEqual(editor.doc.text, "new Saved notes")
+
     async def test_resize_with_dialog_restores_background_to_every_edge(self):
         class ResizableOutput(DummyOutput):
             size = Size(rows=35, columns=100)

@@ -27,7 +27,7 @@ from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import Button, Dialog, Label, MenuContainer, MenuItem, RadioList, TextArea
 
-from suite_files import atomic_write
+from suite_files import RecentFiles, atomic_write
 
 if TYPE_CHECKING:
     from superwrite.objects import EmbeddedImage
@@ -44,7 +44,7 @@ MENU_KEYS = {
     "File": "f", "Edit": "e", "Search": "s", "Insert": "r", "Format": "o",
     "View": "v", "Tools": "t", "Window": "w", "Help": "h",
 }
-MENU_HELP = "F10 opens menus. Use arrows and Enter to choose, or Esc to close.\n"
+MENU_HELP = "F10 opens menus. Use arrows and Enter to choose, or Esc to go back.\n"
 MENU_ACCELERATORS = "Alt+F/E/S/R/O/V/T/W/H opens a menu directly.\n"
 FILE_SHORTCUTS = {"new": "c-n", "open": "c-o", "save": "c-s", "save_as": "f4", "close": "f7", "quit": "c-q"}
 
@@ -125,6 +125,35 @@ def form_buttons(options: Iterable[str], finish: Callable[[str], None]) -> list[
             for label in options]
 
 
+class RecentMenu(MenuItem):
+    """A File submenu shared by the three editors."""
+
+    def __init__(self, config_dir: Path, open_file: Callable[[Path], None]):
+        self.recent = RecentFiles(config_dir)
+        self.open_file = open_file
+        super().__init__("Open recent")
+        self.refresh()
+
+    def remember(self, *paths: Path):
+        self.recent.remember(paths)
+        self.refresh()
+
+    def refresh(self):
+        paths = self.recent.paths
+        names = [path.name.casefold() for path in paths]
+        self.children = []
+        for path in paths:
+            label = path.name
+            if names.count(path.name.casefold()) > 1:
+                # Keep the right end of a long directory path visible.
+                directory = str(path.parent)[-22:]
+                label = f"{clip_cells(label, 20)} · {directory}"
+            label = "".join(char if char.isprintable() else "�" for char in label)
+            self.children.append(menu_item(clip_cells(label, 38), lambda p=path: self.open_file(p)))
+        if not self.children:
+            self.children.append(MenuItem("No recent files", disabled=True))
+
+
 class SuiteMenu(MenuContainer):
     """The editor menu bar, with common keyboard and pointer behavior."""
 
@@ -157,7 +186,10 @@ class SuiteMenu(MenuContainer):
 
         @keys.add("escape", filter=focused)
         def close(event):
-            event.app.layout.focus_last()
+            if len(self.selected_menu) > 2:
+                self.selected_menu.pop()
+            else:
+                event.app.layout.focus_last()
 
         for index, group in enumerate(self.menu_items):
             def open_group(event, i=index):
@@ -166,10 +198,26 @@ class SuiteMenu(MenuContainer):
                     event.app.layout.focus(self.window)
             keys.add("escape", MENU_KEYS[group.text], filter=self.can_open | focused)(open_group)
 
-        for direction, step in (("left", -1), ("right", 1)):
-            def move(event, delta=step):
-                self.selected_menu = [(self.selected_menu[0]+delta) % len(self.menu_items), 0]
-            keys.add(direction, filter=focused, eager=True)(move)
+        def current_item():
+            return self._get_menu(len(self.selected_menu)-1)
+
+        has_submenu = Condition(lambda: len(self.selected_menu) == 2 and bool(current_item().children))
+
+        @keys.add("enter", filter=focused & has_submenu, eager=True)
+        @keys.add("right", filter=focused, eager=True)
+        def right(event):
+            depth = len(self.selected_menu)
+            if has_submenu():
+                self.selected_menu.append(0)
+            elif depth <= 2:
+                self.selected_menu = [(self.selected_menu[0]+1) % len(self.menu_items), 0]
+
+        @keys.add("left", filter=focused, eager=True)
+        def left(event):
+            if len(self.selected_menu) > 2:
+                self.selected_menu.pop()
+            else:
+                self.selected_menu = [(self.selected_menu[0]-1) % len(self.menu_items), 0]
 
 
 class SuiteDialogs:

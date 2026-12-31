@@ -194,6 +194,15 @@ class SuperSlideTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(load_deck(path), [Slide("Updated")])
             self.assertEqual(self.editor.slides, [Slide("Updated")])
             self.assertIn("Updated", self.rendered_text())
+            self.assertEqual(self.editor.recent_menu.recent.paths, [path])
+
+    async def test_recent_deck_opens_from_menu_with_editor_focus(self):
+        path = save_deck(self.config / "agenda.sslide", [Slide("Upcoming agenda", "Review progress")])
+        self.editor.recent_menu.remember(path)
+        self.pipe.send_text("\x1bf" + "\x1b[B"*3 + "\r\r")
+        await self.wait_for(lambda: "Opened agenda.sslide" in self.rendered_text())
+        self.assertEqual(self.editor.path, path)
+        self.assertTrue(self.editor.app.layout.has_focus(self.editor.title))
 
     async def test_presentation_scrolls_a_long_wrapped_line(self):
         self.editor.set_deck([Slide("Long slide", "Detail " * 400 + "End of slide")], None)

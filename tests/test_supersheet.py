@@ -16,7 +16,7 @@ from prompt_toolkit.utils import get_cwidth
 from supersheet.app import SuperSheet
 from supersheet.clipboard import CellBlock, SheetClipboard
 from supersheet.columns import fitted_columns
-from supersheet.formulas import CellError, cell_name, parse_address, shifted_formula
+from supersheet.formulas import CellError, cell_name, parse_address, reference_spans, shifted_formula
 from supersheet.grid import GUTTER, Grid
 from supersheet.sheet import Cell, CellProperties, ColumnProperties, Sheet, load_sheet
 from supersuite.launcher import APPS
@@ -24,6 +24,15 @@ from superwrite.objects import DocumentObject, EmbeddedImage, import_image, obje
 
 
 class SheetTests(unittest.TestCase):
+    def test_formula_reference_spans_respect_the_formula_lexer(self):
+        draft = "= SUM($A2 : C$5, $D:F, 7:$9)+1e2+$B$4+IW1+#REF!"
+        self.assertEqual([(draft[start:end], bounds) for start, end, bounds in reference_spans(draft)], [
+            ("$A2 : C$5", (1, 0, 4, 2)), ("$D:F", (0, 3, 9999, 5)),
+            ("7:$9", (6, 0, 8, 255)), ("$B$4", (3, 1, 3, 1)),
+        ])
+        self.assertEqual(list(reference_spans("SUM(A2)")), [])
+        self.assertEqual(list(reference_spans("=SUM(A2:#REF!)")), [])
+
     def test_desktop_clipboard_tracks_latest_range_and_external_replacement(self):
         clipboard = SheetClipboard(system=True)
         block = CellBlock(2, 3, {(0, 0): Cell("雪\t1"), (0, 2): Cell('two "quotes"'),
@@ -372,6 +381,57 @@ class SuperSheetTests(unittest.IsolatedAsyncioTestCase):
         await self.wait_for(lambda: not self.editor.editing)
         self.assertEqual(self.editor.sheet.value((0, 0)), 5)
         self.assertEqual(len(self.editor.sheet.undo_stack), 1)
+
+    async def test_clicking_formula_bar_reference_reveals_it_without_moving_selection(self):
+        self.editor.replace_sheet(Sheet({(0, 0): "=1e2+$M$46"}))
+        # The formula bar starts at screen column 17, after the address and fx.
+        await self.wait_for(lambda: "=1e2+$M$46" in self.rendered_text())
+        self.pipe.send_text("\x1b[<0;23;3M\x1b[<0;23;3m")
+        grid = self.editor.grid
+        await self.wait_for(lambda: grid.inspections == ((45, 12, 45, 12),))
+        self.assertIn(12, grid.widths)
+        line = grid.get_line(grid.visible_rows.index((45, 0))+1)
+        self.assertTrue(any("class:grid-reference" in fragment[0] for fragment in line))
+        self.assertEqual(grid.cursor, (0, 0))
+        self.assertFalse(self.editor.editing)
+        self.assertFalse(self.editor.sheet.dirty)
+        self.pipe.send_text("\x1b")
+        await self.wait_for(lambda: not grid.inspections)
+        self.assertEqual(grid.visible_rows[0], (0, 0))
+        self.assertIn(0, grid.widths)
+
+    async def test_editing_highlights_selected_formula_references_and_clears_on_cancel(self):
+        self.editor.replace_sheet(Sheet({(0, 0): "=SUM(B2:C3)+$D$4"}))
+        self.pipe.send_text("\x1bOQ\x1b[H" + "\x1b[1;2C"*16)
+        grid = self.editor.grid
+        await self.wait_for(lambda: grid.inspections == ((1, 1, 2, 2), (3, 3, 3, 3)))
+        self.assertEqual(self.editor.field.text, "=SUM(B2:C3)+$D$4")
+        self.assertTrue(self.editor.app.layout.has_focus(self.editor.field))
+        self.pipe.send_text("\x1b")
+        await self.wait_for(lambda: not self.editor.editing and not grid.inspections)
+        self.assertTrue(self.editor.app.layout.has_focus(grid))
+        self.assertFalse(self.editor.sheet.dirty)
+
+    async def test_recent_submenu_reopens_sheet_and_honors_unsaved_prompt(self):
+        config = self.config.resolve()
+        path = Sheet({(0, 0): "Recent workbook"}).save(config / "recent.ssheet")
+        self.editor.recent_menu.remember(path)
+        self.editor.sheet.edit((0, 0), "Unsaved")
+        self.pipe.send_text("\x1bf" + "\x1b[B"*3 + "\x1b[C")
+        await self.wait_for(lambda: "recent.ssheet" in self.rendered_text())
+        self.assertEqual(len(self.editor.menus.selected_menu), 3)
+        self.pipe.send_text("\r")
+        await self.wait_for(lambda: "Unsaved changes" in self.rendered_text())
+        self.pipe.send_text("\x1b")
+        await self.wait_for(lambda: not self.editor.busy)
+        self.assertEqual(self.editor.sheet.raw((0, 0)), "Unsaved")
+        self.assertTrue(self.editor.app.layout.has_focus(self.editor.grid))
+        self.pipe.send_text("\x1bf" + "\x1b[B"*3 + "\r\r")
+        await self.wait_for(lambda: "Unsaved changes" in self.rendered_text())
+        self.pipe.send_text("\x1b[C\r")
+        await self.wait_for(lambda: self.editor.sheet.path == path and not self.editor.busy)
+        self.assertEqual(self.editor.sheet.raw((0, 0)), "Recent workbook")
+        self.assertTrue(self.editor.app.layout.has_focus(self.editor.grid))
 
     async def test_formula_mouse_drag_and_headers_insert_evaluable_ranges(self):
         self.editor.replace_sheet(Sheet({(1, 1): "2", (2, 2): "3", (9999, 1): "4", (1, 255): "5"}))
